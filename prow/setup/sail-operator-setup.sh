@@ -197,6 +197,7 @@ function patch_config() {
       .spec.values.meshConfig.defaultConfig.proxyMetadata.ISTIO_META_DNS_CAPTURE = "true"
     ' -i "$WORKDIR/$SAIL_IOP_FILE"
     echo "Enabled DNS capture for Istio proxy."
+    
   fi
 
   # Set Ambient config if set
