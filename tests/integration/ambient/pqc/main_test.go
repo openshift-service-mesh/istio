@@ -18,6 +18,7 @@ package pqc
 
 import (
 	"fmt"
+	"net/http"
 	"path"
 	"testing"
 	"time"
@@ -239,7 +240,7 @@ spec:
 						MinVersion:       "1.3",
 						CurvePreferences: []string{"X25519MLKEM768"},
 					},
-					Check: check.OK(),
+					Check: check.Status(http.StatusOK),
 				})
 			})
 
@@ -256,7 +257,8 @@ spec:
 						MinVersion:       "1.3",
 						CurvePreferences: []string{"P-256"},
 					},
-					Check: check.Or(check.TLSHandshakeFailure(), check.ConnectionResetByPeer()),
+					Timeout: 5 * time.Second,
+					Check:   check.TLSHandshakeFailure(),
 				})
 			})
 		})
