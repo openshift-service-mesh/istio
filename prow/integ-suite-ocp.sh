@@ -184,6 +184,11 @@ if [ "${IBM}" == "true" ]; then
     base_cmd+=("--istio.test.skipTProxy=true")
 fi
 
+# IBM specific modifications
+if [ "${IBM}" == "true" ]; then
+    base_cmd+=("--istio.test.skipTProxy=true")
+fi
+
 # Gateway Conformance Test related modifications
 if [ "${TEST_SUITE}" == "pilot" ]; then
     # Until OCP 4.19 default CRDs has https://github.com/kubernetes-sigs/gateway-api/pull/3389 we need following patch
