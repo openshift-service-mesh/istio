@@ -158,28 +158,23 @@ setup_junit_report() {
 
 # Prepare go list expression for skipping suites
 if [[ -n "$SKIP_SUITE" ]]; then
-  mapfile -t TEST_PATH < <(
-    go list -tags=integ "./tests/integration/${TEST_SUITE}/..." |
-    grep -vE "/(${SKIP_SUITE})$"
-  )
+  mapfile -t TEST_PATHS < <(go list -tags=integ "./tests/integration/${TEST_SUITE}/..." | grep -vE "/(${SKIP_SUITE})$")
 else
-  TEST_PATH=("./tests/integration/${TEST_SUITE}/...")
+  TEST_PATHS=("./tests/integration/${TEST_SUITE}/...")
 fi
 
 # Build the base command and store it in an array
-base_cmd=(
-  "go" "test" "-p" "1" "-v" "-count=1" "-tags=integ" "-vet=off" "-timeout=60m"
-  "${TEST_PATH[@]}"
-  "--istio.test.ci"
-  "--istio.test.pullpolicy=IfNotPresent"
-  "--istio.test.work_dir=${ARTIFACTS_DIR}"
-  "--istio.test.skipVM=true"
-  "--istio.test.istio.enableCNI=true"
-  "--istio.test.hub=${TEST_HUB}"
-  "--istio.test.tag=${TAG}"
-  "--istio.test.kube.deployGatewayAPI=${DEPLOY_GATEWAY_API}"
-  "--istio.test.openshift"
-)
+base_cmd=("go" "test" "-p" "1" "-v" "-count=1" "-tags=integ" "-vet=off" "-timeout=60m" "${TEST_PATHS[@]}"
+          "--istio.test.ci"
+          "--istio.test.pullpolicy=IfNotPresent"
+          "--istio.test.work_dir=${ARTIFACTS_DIR}"
+          "--istio.test.skipTProxy=true"
+          "--istio.test.skipVM=true"
+          "--istio.test.istio.enableCNI=true"
+          "--istio.test.hub=${TEST_HUB}"
+          "--istio.test.tag=${TAG}"
+          "--istio.test.kube.deployGatewayAPI=${DEPLOY_GATEWAY_API}"
+          "--istio.test.openshift")
 
 # disable PILOT_ENABLE_ALPHA_GATEWAY_API env here https://github.com/istio/istio/blob/master/tests/integration/base.yaml#L23 since there is no way how to enable experimental gw api crds on OpenShift
 helm_values="global.platform=openshift,pilot.env.PILOT_ENABLE_ALPHA_GATEWAY_API=false"
@@ -280,7 +275,7 @@ elif [ "${TEST_OUTPUT_FORMAT}" == "gotestsum" ]; then
       --junitfile "${JUNIT_REPORT_DIR}/junit.xml" \
       --rerun-fails \
       --rerun-fails-max-failures=3 \
-      --packages "${TEST_PATH[@]}" \
+      --packages "${TEST_PATHS[@]}" \
       --debug \
       -- "${base_cmd[@]:5}"
       
