@@ -48,7 +48,7 @@ func TestStatusCollections(t *testing.T) {
 	fakeCol := krt.NewMutableCollection[Status](nil, []Status{obj1}, krt.WithStop(stop))
 	status.RegisterStatus(c.status, fakeCol.AsCollection(), func(i *v1.ConfigMap) string {
 		return ""
-	}, c.tagWatcher.AccessUnprotected())
+	})
 
 	sq1 := &TestStatusQueue{state: map[status.Resource]any{}}
 	setAndWait(t, c, sq1)
