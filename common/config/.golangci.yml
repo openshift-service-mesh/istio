@@ -241,6 +241,33 @@ linters:
       - linters:
           - staticcheck
         text: 'SA1019: grpc.WithReturnConnectionError'
+      # x/net v0.62.0 deprecates the x/net/http2 and h2c APIs in favor of
+      # net/http's native HTTP/2 support (Go 1.24+). Migrating off them is a
+      # larger change; suppress the deprecation warnings for now.
+      - linters:
+          - staticcheck
+        text: 'SA1019: .*http2.* is deprecated'
+      - linters:
+          - staticcheck
+        text: 'SA1019: .*h2c.* is deprecated'
+      - linters:
+          - staticcheck
+        text: 'SA1019: .*CloseIdleConnections is deprecated'
+      # The http2.Transport fields and methods are deprecated as well; the
+      # warnings reference the variable names (t2., h2., transport.), so the
+      # .*http2.* rule above does not match them.
+      - linters:
+          - staticcheck
+        text: 'SA1019: .*ReadIdleTimeout is deprecated'
+      - linters:
+          - staticcheck
+        text: 'SA1019: .*PingTimeout is deprecated'
+      - linters:
+          - staticcheck
+        text: 'SA1019: .*AllowHTTP is deprecated'
+      - linters:
+          - staticcheck
+        text: 'SA1019: .*RoundTrip is deprecated'
       - path: (.+)\.go$
         text: composite literal uses unkeyed fields
       # TODO: remove following rule in the future
