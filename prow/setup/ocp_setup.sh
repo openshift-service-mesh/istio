@@ -257,6 +257,7 @@ metadata:
 timeout --foreground -v -s SIGHUP -k ${TIMEOUT} ${TIMEOUT} bash -c 'until oc get pods -n metallb-system --no-headers | grep controller | grep "Running"; do sleep 5; done && echo "The MetalLB controller is running."'
 
   # Waiting for MetalLB speaker daemonset to be ready
+# shellcheck disable=SC2016
 timeout --foreground -v -s SIGHUP -k ${TIMEOUT} ${TIMEOUT} bash -c '
   until d=$(oc get ds speaker -n metallb-system -o jsonpath="{.status.desiredNumberScheduled} {.status.numberReady}" 2>/dev/null) && [[ -n "${d%% *}" && "${d%% *}" != "0" && "${d%% *}" == "${d#* }" ]]; do sleep 5; done'
 
@@ -275,7 +276,7 @@ spec:
     - ${ip_range}" | oc apply -f -
 
   # Check the IP address pool is created
-  timeout --foreground -v -s SIGHUP -k ${TIMEOUT} ${TIMEOUT} bash -c 'until oc get IPAddressPool default -n metallb-system; do sleep 5; done && echo "The IP address pool has been created."'
+timeout --foreground -v -s SIGHUP -k ${TIMEOUT} ${TIMEOUT} bash -c 'until oc get IPAddressPool default -n metallb-system; do sleep 5; done && echo "The IP address pool has been created."'
   
   # IBM specific modifications
   if [ "${IBM}" == "true" ]; then
