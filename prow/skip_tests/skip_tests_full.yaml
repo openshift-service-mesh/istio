@@ -194,6 +194,9 @@ test_suites:
       - name: "TestAuthz_MultipleCustomProviders_Overlapping"
         reason: "The tests modify its configuration during the execution, which is not supported right now by Sail Operator install flow. (#74327)"
         skip_in: ['downstream','midstream_sail']
+      - name: "TestAuthz_MultipleCustomProviders_FilterChainVerification/validate-provider-isolation"
+        reason: "Disable the test as it requires config change during execution which is not supported by Sail Operator"
+        skip_in: ['downstream','midstream_sail']
       - name: "TestSidecarMutualTlsOrigination/valid_crl"
         reason: "CRL revocation does not propagate to sidecar on OCP — cri-o ConfigMap volume update behavior prevents CRL from taking effect"
         skip_in: ['downstream','midstream_sail','midstream_helm']
