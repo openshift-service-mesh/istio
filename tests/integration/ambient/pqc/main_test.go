@@ -18,6 +18,7 @@ package pqc
 
 import (
 	"fmt"
+	"net/http"
 	"path"
 	"testing"
 	"time"
@@ -62,11 +63,15 @@ func TestMain(m *testing.M) {
 	framework.
 		NewSuite(m).
 		Label(testlabel.CustomSetup).
+		SkipIf("PQC is not working on FIPS cluster due to X25519MLKEM", func(t resource.Context) bool {
+			return t.Settings().Fips
+		}).
 		Label(testlabel.PQC).
 		Label(testlabel.Full).
 		Setup(istio.Setup(&i, func(ctx resource.Context, cfg *istio.Config) {
 			ctx.Settings().Ambient = true
 			ctx.Settings().SkipVMs()
+			ctx.Settings().EchoImage = "quay.io/sail-dev/app:release-1.28"
 			if ctx.Settings().AmbientMultiNetwork {
 				cfg.DeployEastWestGW = true
 				cfg.Values["pilot.env.AMBIENT_ENABLE_MULTI_NETWORK"] = "true"
@@ -236,7 +241,7 @@ spec:
 						MinVersion:       "1.3",
 						CurvePreferences: []string{"X25519MLKEM768"},
 					},
-					Check: check.OK(),
+					Check: check.Status(http.StatusOK),
 				})
 			})
 
@@ -253,7 +258,8 @@ spec:
 						MinVersion:       "1.3",
 						CurvePreferences: []string{"P-256"},
 					},
-					Check: check.Or(check.TLSHandshakeFailure(), check.ConnectionResetByPeer()),
+					Timeout: 5 * time.Second,
+					Check:   check.TLSHandshakeFailure(),
 				})
 			})
 		})
@@ -262,6 +268,28 @@ spec:
 func TestWaypoint(t *testing.T) {
 	framework.NewTest(t).
 		Run(func(t framework.TestContext) {
+			serviceEntryYaml := `
+apiVersion: networking.istio.io/v1
+kind: ServiceEntry
+metadata:
+  name: external
+spec:
+  hosts:
+  - server.{{.ExternalNamespace}}.svc.cluster.local
+  ports:
+  - name: https
+    number: 8443
+    protocol: HTTPS
+  location: MESH_EXTERNAL
+  resolution: DNS
+  endpoints:
+  - address: server.{{.ExternalNamespace}}.svc.cluster.local`
+			t.ConfigIstio().
+				Eval(internalNs.Name(), map[string]string{
+					"ExternalNamespace": externalNs.Name(),
+				}, serviceEntryYaml).
+				ApplyOrFail(t)
+
 			t.NewSubTest("TLS connection with PQC-compliant settings should succeed").Run(func(t framework.TestContext) {
 				a.CallOrFail(t, echo.CallOptions{
 					To: server,
@@ -350,37 +378,32 @@ spec:
 					ApplyOrFail(t, apply.CleanupConditionally)
 
 				rootCert := file.AsStringOrFail(t, path.Join(env.IstioSrc, "tests/testdata/certs/dns/root-cert.pem"))
-				caConfigMap := `
+				caSecret := `
 apiVersion: v1
-kind: ConfigMap
+kind: Secret
 metadata:
   name: external-ca-cert
-data:
+stringData:
   ca.crt: |
 {{.RootCert | indent 4}}`
 				t.ConfigIstio().
-					Eval(internalNs.Name(), map[string]any{"RootCert": rootCert}, caConfigMap).
+					Eval(egressNamespace.Name(), map[string]any{"RootCert": rootCert}, caSecret).
 					ApplyOrFail(t, apply.CleanupConditionally)
 
-				backendTLSPolicy := `
-apiVersion: gateway.networking.k8s.io/v1
-kind: BackendTLSPolicy
+				destinationRule := `
+apiVersion: networking.istio.io/v1
+kind: DestinationRule
 metadata:
   name: external-tls
 spec:
-  targetRefs:
-  - group: networking.istio.io
-    kind: ServiceEntry
-    name: external
-    sectionName: http
-  validation:
-    hostname: server.default.svc
-    caCertificateRefs:
-    - kind: ConfigMap
-      name: external-ca-cert
-      group: ""`
+  host: server.{{.ExternalNamespace}}.svc.cluster.local
+  trafficPolicy:
+    tls:
+      mode: SIMPLE
+      sni: server.default.svc
+      credentialName: external-ca-cert`
 				t.ConfigIstio().
-					YAML(internalNs.Name(), backendTLSPolicy).
+					Eval(internalNs.Name(), map[string]string{"ExternalNamespace": externalNs.Name()}, destinationRule).
 					ApplyOrFail(t, apply.CleanupConditionally)
 
 				httpRoute := fmt.Sprintf(`
