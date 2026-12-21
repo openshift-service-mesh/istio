@@ -35,7 +35,6 @@ import (
 	"istio.io/istio/pkg/kube/controllers"
 	"istio.io/istio/pkg/kube/krt"
 	"istio.io/istio/pkg/ptr"
-	"istio.io/istio/pkg/revisions"
 	"istio.io/istio/pkg/slices"
 	"istio.io/istio/pkg/util/protomarshal"
 	"istio.io/istio/pkg/util/sets"
@@ -137,7 +136,6 @@ func AgwRouteCollection(
 	tcpRouteCol krt.Collection[*gatewayv1.TCPRoute],
 	tlsRouteCol krt.Collection[*gatewayv1.TLSRoute],
 	inputs RouteContextInputs,
-	tagWatcher krt.RecomputeProtected[revisions.TagWatcher],
 	krtopts krt.OptionsBuilder,
 ) (krt.Collection[AgwResource], krt.Collection[*RouteAttachment]) {
 	// Create httpRoutes collection

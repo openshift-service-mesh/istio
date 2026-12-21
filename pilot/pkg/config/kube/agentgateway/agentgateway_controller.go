@@ -166,7 +166,7 @@ func NewAgwController(
 		cluster:        options.ClusterID,
 		revision:       options.Revision,
 		istioNamespace: options.SystemNamespace,
-		status:         &status.StatusCollections{},
+		status:         status.NewStatusCollections(tw, stop),
 		tagWatcher:     krt.NewRecomputeProtected(tw, false, opts.WithName("tagWatcher")...),
 		waitForCRD:     waitForCRD,
 		gatewayContext: krt.NewRecomputeProtected(atomic.NewPointer[gatewaycommon.GatewayContext](nil), false, opts.WithName("gatewayContext")...),
@@ -760,7 +760,6 @@ func (c *Controller) buildAgwResources(
 		c.inputs.TCPRoutes,
 		c.inputs.TLSRoutes,
 		routeInputs,
-		c.tagWatcher,
 		opts,
 	)
 
