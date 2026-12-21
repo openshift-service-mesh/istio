@@ -18,9 +18,13 @@ import (
 	"testing"
 
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	gw "sigs.k8s.io/gateway-api/apis/v1"
 
+	"istio.io/api/label"
 	"istio.io/istio/pilot/pkg/networking/core"
 	"istio.io/istio/pilot/pkg/serviceregistry/kube/controller"
 	"istio.io/istio/pilot/pkg/status"
@@ -30,6 +34,39 @@ import (
 	"istio.io/istio/pkg/test"
 	"istio.io/istio/pkg/test/util/assert"
 )
+
+func TestUnlabelledRouteStatusWithRevisionedGateway(t *testing.T) {
+	gateway := &gw.Gateway{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "gwspec", Namespace: "ns1",
+			Labels: map[string]string{label.IoIstioRev.Name: "canary"},
+		},
+		Spec: *gatewaySpec.DeepCopy(),
+	}
+	route := &gw.HTTPRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "route", Namespace: "ns1"},
+		Spec:       *httpRouteSpec.DeepCopy(),
+	}
+	c := setupControllerWithRevision(t, "canary", gateway, route,
+		&v1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns1"}},
+		&gw.GatewayClass{ObjectMeta: metav1.ObjectMeta{Name: "gwclass"}, Spec: *gatewayClassSpec},
+	)
+	watcher := c.tagWatcher.AccessUnprotected()
+	assert.Equal(t, watcher.IsMine(gateway.ObjectMeta), true)
+	assert.Equal(t, watcher.IsMine(route.ObjectMeta), false)
+
+	q := &TestStatusQueue{state: map[status.Resource]any{}}
+	setAndWait(t, c, q)
+	assert.EventuallyEqual(t, func() bool {
+		for _, written := range q.Statuses() {
+			if s, ok := written.(*gw.HTTPRouteStatus); ok &&
+				len(s.Parents) == 1 && meta.IsStatusConditionTrue(s.Parents[0].Conditions, "Accepted") {
+				return true
+			}
+		}
+		return false
+	}, true)
+}
 
 func TestStatusCollections(t *testing.T) {
 	stop := test.NewStop(t)

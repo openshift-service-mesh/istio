@@ -683,7 +683,6 @@ func (c *Controller) buildAgwResources(
 		c.inputs.TCPRoutes,
 		c.inputs.TLSRoutes,
 		routeInputs,
-		c.tagWatcher,
 		opts,
 	)
 
