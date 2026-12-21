@@ -166,7 +166,7 @@ func NewAgwController(
 		cluster:        options.ClusterID,
 		revision:       options.Revision,
 		istioNamespace: options.SystemNamespace,
-		status:         status.NewStatusCollections(tw, stop),
+		status:         &status.StatusCollections{},
 		tagWatcher:     krt.NewRecomputeProtected(tw, false, opts.WithName("tagWatcher")...),
 		waitForCRD:     waitForCRD,
 		gatewayContext: krt.NewRecomputeProtected(atomic.NewPointer[gatewaycommon.GatewayContext](nil), false, opts.WithName("gatewayContext")...),
