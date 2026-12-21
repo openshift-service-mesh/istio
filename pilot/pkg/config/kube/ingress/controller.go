@@ -122,7 +122,7 @@ func NewController(
 	c := &Controller{
 		client:     client,
 		stop:       stop,
-		status:     &status.StatusCollections{},
+		status:     status.NewStatusCollections(tw, stop),
 		xdsUpdater: xdsUpdater,
 	}
 
