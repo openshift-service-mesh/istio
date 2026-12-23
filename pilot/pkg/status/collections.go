@@ -28,25 +28,26 @@ import (
 	"istio.io/istio/pkg/slices"
 )
 
-type StatusRegistration = func(statusWriter Queue) krt.HandlerRegistration
+// Use a separate identity for each activation so an in-flight handler from a previous
+// activation cannot enqueue on either the old or the current queue.
+type activeStatusQueue struct{ Queue }
 
 // StatusCollections stores a variety of collections that can write status.
 // These can be fed into a queue which can be dynamically changed (to handle leader election)
 type StatusCollections struct {
-	mu           sync.Mutex
-	constructors []func(statusWriter Queue) krt.HandlerRegistration
-	active       []krt.HandlerRegistration
-	queue        Queue
-}
-
-func (s *StatusCollections) Register(sr StatusRegistration) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.constructors = append(s.constructors, sr)
+	mu            sync.Mutex
+	registrations []func(*activeStatusQueue) krt.HandlerRegistration
+	active        []krt.HandlerRegistration
+	queue         *activeStatusQueue
 }
 
 func (s *StatusCollections) UnsetQueue() {
-	// Now we are disabled
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.unsetQueue()
+}
+
+func (s *StatusCollections) unsetQueue() {
 	s.queue = nil
 	for _, act := range s.active {
 		act.UnregisterHandler()
@@ -57,11 +58,10 @@ func (s *StatusCollections) UnsetQueue() {
 func (s *StatusCollections) SetQueue(queue Queue) []krt.Syncer {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// Now we are enabled!
-	s.queue = queue
-	// Register all constructors
-	s.active = slices.Map(s.constructors, func(reg StatusRegistration) krt.HandlerRegistration {
-		return reg(queue)
+	s.unsetQueue()
+	s.queue = &activeStatusQueue{queue}
+	s.active = slices.Map(s.registrations, func(subscribe func(*activeStatusQueue) krt.HandlerRegistration) krt.HandlerRegistration {
+		return subscribe(s.queue)
 	})
 	return slices.Map(s.active, func(e krt.HandlerRegistration) krt.Syncer {
 		return e
@@ -72,31 +72,54 @@ func (s *StatusCollections) SetQueue(queue Queue) []krt.Syncer {
 // krt.ObjectWithStatus, in theory, can contain anything in the "object" field. This function requires it to contain
 // the current live *status*, and a passed in getStatus to extract it from the object.
 // It will then compare the live status to the desired status to determine whether to write or not.
-func RegisterStatus[I controllers.Object, IS any](s *StatusCollections, statusCol krt.StatusCollection[I, IS], getStatus func(I) IS) {
-	reg := func(statusWriter Queue) krt.HandlerRegistration {
-		h := statusCol.Register(func(o krt.Event[krt.ObjectWithStatus[I, IS]]) {
-			l := o.Latest()
-			liveStatus := getStatus(l.Obj)
-			if krt.Equal(liveStatus, l.Status) {
-				// We want the same status we already have! No need for a write so skip this.
-				// Note: the Equals() function on ObjectWithStatus does not compare these. It only compares "old live + desired" == "new live + desired".
-				// So if either the live OR the desired status changes, this callback will trigger.
-				// Here, we do smarter filtering and can just check whether we meet the desired state.
-				log.Debugf("suppress change for %v %v", l.ResourceName(), l.Obj.GetResourceVersion())
+func RegisterStatus[I controllers.Object, IS any](
+	s *StatusCollections,
+	statusCol krt.StatusCollection[I, IS],
+	getStatus func(I) IS,
+) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.registrations = append(s.registrations, func(queue *activeStatusQueue) krt.HandlerRegistration {
+		return statusCol.Register(func(o krt.Event[krt.ObjectWithStatus[I, IS]]) {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if s.queue != queue {
 				return
 			}
-			status := &l.Status
-			if o.Event == controllers.EventDelete {
-				// if the object is being deleted, we should not reset status
-				var empty IS
-				status = &empty
+
+			// A queued event may be older than the collection's current desired status.
+			latest := o.Latest()
+			if current := statusCol.GetKey(latest.ResourceName()); current != nil {
+				reconcileStatus(queue.Queue, *current, controllers.EventUpdate, getStatus)
+			} else if o.Event == controllers.EventDelete {
+				reconcileStatus(queue.Queue, latest, o.Event, getStatus)
 			}
-			enqueueStatus(statusWriter, l.Obj, status)
-			log.Debugf("Enqueued status update for %v %v: %v", l.ResourceName(), l.Obj.GetResourceVersion(), status)
 		})
-		return h
+	})
+}
+
+func reconcileStatus[I controllers.Object, IS any](
+	statusWriter Queue,
+	desired krt.ObjectWithStatus[I, IS],
+	event controllers.EventType,
+	getStatus func(I) IS,
+) {
+	if krt.Equal(getStatus(desired.Obj), desired.Status) {
+		// We want the same status we already have! No need for a write so skip this.
+		// Note: the Equals() function on ObjectWithStatus does not compare these. It only compares "old live + desired" == "new live + desired".
+		// So if either the live OR the desired status changes, this callback will trigger.
+		// Here, we do smarter filtering and can just check whether we meet the desired state.
+		log.Debugf("suppress change for %v %v", desired.ResourceName(), desired.Obj.GetResourceVersion())
+		return
 	}
-	s.Register(reg)
+	wanted := &desired.Status
+	if event == controllers.EventDelete {
+		// if the object is being deleted, we should not reset status
+		var empty IS
+		wanted = &empty
+	}
+	enqueueStatus(statusWriter, desired.Obj, wanted)
+	log.Debugf("Enqueued status update for %v %v: %v", desired.ResourceName(), desired.Obj.GetResourceVersion(), wanted)
 }
 
 func enqueueStatus[T any](sw Queue, obj controllers.Object, ws T) {
