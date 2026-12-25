@@ -37,6 +37,7 @@ import (
 	googleproto "google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 	wrappers "google.golang.org/protobuf/types/known/wrapperspb"
+	"k8s.io/apimachinery/pkg/types"
 
 	extensions "istio.io/api/extensions/v1alpha1"
 	networking "istio.io/api/networking/v1alpha3"
@@ -54,6 +55,7 @@ import (
 	security "istio.io/istio/pilot/pkg/security/model"
 	netutil "istio.io/istio/pilot/pkg/util/network"
 	"istio.io/istio/pilot/pkg/util/protoconv"
+	"istio.io/istio/pilot/pkg/xds/endpoints"
 	xdsfilters "istio.io/istio/pilot/pkg/xds/filters"
 	"istio.io/istio/pkg/config"
 	"istio.io/istio/pkg/config/constants"
@@ -205,6 +207,7 @@ func (lb *ListenerBuilder) buildWaypointInbound() []*listener.Listener {
 	wls, wps := findWaypointResources(lb.node, lb.push)
 	if wps != nil {
 		orderedWPS = wps.orderedServices
+		lb.waypointSvcs = wps.services
 	}
 
 	listeners := []*listener.Listener{
@@ -915,6 +918,13 @@ func (lb *ListenerBuilder) buildWaypointHTTPFilters(svc *model.Service) (pre []*
 	if features.EnableAmbientMultiNetwork && features.EnableAmbientTLSProxyHTTPMetrics {
 		pre = append(pre, buildSetTLSFilterExchangeHTTPFilter())
 	}
+	// Separate RBAC filters which can be overridden by per-route configuration,
+	// so they are run after filters which may clear the route cache. Per-route
+	// ALLOW/DENY configuration must have an RBAC filter to override, thus when
+	// no listener-scoped ALLOW or DENY RBAC filters exist, we have to create
+	// an empty RBAC filter to allow per-route overrides.
+	rbacFilters, routeOverridableRBACFilters := authz.PartitionRouteOverridableRBACFilters(
+		lb.node, cls, authzBuilder.BuildHTTP(cls))
 	// TODO: how to deal with ext-authz? It will be in the ordering twice
 	// TODO policies here will need to be different per-chain (service attached)
 	// If the waypoint has opted in via annotation, synthesize XFCC from the
@@ -927,10 +937,11 @@ func (lb *ListenerBuilder) buildWaypointHTTPFilters(svc *model.Service) (pre []*
 	pre = extension.PopAppendHTTPTrafficExtension(pre, trafficExtensions, extensions.TrafficExtension_AUTHN)
 	pre = append(pre, authnBuilder.BuildHTTP(cls)...)
 	pre = extension.PopAppendHTTPTrafficExtension(pre, trafficExtensions, extensions.TrafficExtension_AUTHZ)
-	pre = append(pre, authzBuilder.BuildHTTP(cls)...)
+	pre = append(pre, rbacFilters...)
 	// TODO: these feel like the wrong place to insert, but this retains backwards compatibility with the original implementation
 	post = extension.PopAppendHTTPTrafficExtension(post, trafficExtensions, extensions.TrafficExtension_STATS)
 	post = extension.PopAppendHTTPTrafficExtension(post, trafficExtensions, extensions.TrafficExtension_UNSPECIFIED)
+	post = append(post, routeOverridableRBACFilters...)
 	post = append(post, xdsfilters.GenerateWaypointUpstreamMetadataFilter())
 	post = append(post, lb.push.Telemetry.HTTPFilters(lb.node, cls, svc)...)
 	return pre, post
@@ -978,7 +989,6 @@ func (lb *ListenerBuilder) buildWaypointInboundHTTPFilters(svc *model.Service, c
 		httpOpts.connectionManager.ForwardClientCertDetails = hcm.HttpConnectionManager_ALWAYS_FORWARD_ONLY
 	}
 	h := lb.buildHTTPConnectionManager(httpOpts)
-
 	// Last filter must be router.
 	router := h.HttpFilters[len(h.HttpFilters)-1]
 	h.HttpFilters = append(pre, h.HttpFilters[:len(h.HttpFilters)-1]...)
@@ -1022,7 +1032,7 @@ func (lb *ListenerBuilder) buildWaypointNetworkFilters(svc *model.Service, fcc i
 			// Similar to above, we have to pick one subset. Not sure why this logic is different but this aligns with sidecars.
 			subsetName = routes[0].Destination.Subset
 		}
-		destinationRule = CastDestinationRule(lb.node.SidecarScope.DestinationRule(model.TrafficDirectionOutbound, lb.node, svcHostname).GetRule())
+		destinationRule = CastDestinationRule(lb.waypointDestinationRule(svcHostname).GetRule())
 
 		if len(routes) == 1 {
 			route := routes[0]
@@ -1135,13 +1145,14 @@ func getTCPRouteMatch(tcp []*networking.TCPRoute, port int) []*networking.RouteD
 	return nil
 }
 
-func buildRouteVHostDomains(svc *model.Service) []string {
+func buildRouteVHostDomains(svc *model.Service, port int) []string {
 	// This avoids HTTP Host injection to take advantage of dynamic forward proxy
 	// hostnames when wildcards are present by restricting accepted hostnames to those
 	// matching the original wildcarded service host.
 	domains := []string{"*"}
 	if svc != nil && svc.Resolution == model.DynamicDNS {
-		domains = []string{svc.Hostname.String()}
+		// Clients send the port in the Host header when it is not the protocol default.
+		domains = appendDomainPort(nil, svc.Hostname.String(), port)
 	}
 	return domains
 }
@@ -1150,6 +1161,11 @@ func buildWaypointInboundHTTPRouteConfig(lb *ListenerBuilder, svc *model.Service
 	// TODO: Policy binding via VIP+Host is inapplicable for direct pod access.
 	if svc == nil {
 		return buildSidecarInboundHTTPRouteConfig(svc, lb, cc)
+	}
+
+	var perRouteAuthz *authz.PerRouteBuilder
+	if features.EnableGatewayAPIHTTPRouteAuth {
+		perRouteAuthz = authz.NewPerRouteBuilderForService(lb.push, lb.node, svc)
 	}
 
 	virtualServices := getVirtualServiceForWaypoint(lb.node.ConfigNamespace, svc, lb.node.SidecarScope.EgressListeners[0].VirtualServices())
@@ -1163,7 +1179,7 @@ func buildWaypointInboundHTTPRouteConfig(lb *ListenerBuilder, svc *model.Service
 		if vs.Spec.(*networking.VirtualService).Http == nil {
 			continue
 		}
-		vsRoutes, err := lb.waypointInboundRoute(*vs, cc.port.Port)
+		vsRoutes, err := lb.waypointInboundRoute(*vs, cc.port.Port, perRouteAuthz)
 		if err != nil {
 			log.Debugf("omitting routes for virtual service %v/%v due to error: %v", vs.Namespace, vs.Name, err)
 			continue
@@ -1176,7 +1192,7 @@ func buildWaypointInboundHTTPRouteConfig(lb *ListenerBuilder, svc *model.Service
 
 	inboundVHost := &route.VirtualHost{
 		Name:    inboundVirtualHostPrefix + strconv.Itoa(cc.port.Port), // Format: "inbound|http|%d"
-		Domains: buildRouteVHostDomains(svc),
+		Domains: buildRouteVHostDomains(svc, cc.port.Port),
 		Routes:  routes,
 	}
 
@@ -1207,18 +1223,35 @@ func getVirtualServiceForWaypoint(configNamespace string, svc *model.Service, co
 	return matching
 }
 
-func (lb *ListenerBuilder) waypointInboundRoute(virtualService config.Config, listenPort int) ([]*route.Route, error) {
+func (lb *ListenerBuilder) waypointInboundRoute(virtualService config.Config, listenPort int, perRouteAuthz *authz.PerRouteBuilder) ([]*route.Route, error) {
 	vs, ok := virtualService.Spec.(*networking.VirtualService)
 	if !ok { // should never happen
 		return nil, fmt.Errorf("in not a virtual service: %#v", virtualService)
 	}
 
+	origins, err := istio_route.HTTPRouteOrigins(virtualService, len(vs.Http))
+	if err != nil {
+		return nil, err
+	}
+
 	out := make([]*route.Route, 0, len(vs.Http))
 
+	authzOpts := istio_route.RouteOptions{}
+	if perRouteAuthz != nil {
+		authzOpts.BuildPerRouteAuthConfig = perRouteAuthz.Build
+	}
+
 	catchall := false
-	for _, http := range vs.Http {
+	for i, http := range vs.Http {
+		var origin types.NamespacedName
+
+		if origins != nil {
+			origin = origins[i]
+		}
+
 		if len(http.Match) == 0 {
 			if r := lb.translateWaypointRoute(virtualService, http, nil, listenPort); r != nil {
+				istio_route.ApplyPerRouteAuthPolicy(r, origin, authzOpts)
 				out = append(out, r)
 			}
 			// This is a catchall route, so we can stop processing the rest of the routes.
@@ -1233,6 +1266,7 @@ func (lb *ListenerBuilder) waypointInboundRoute(virtualService config.Config, li
 			}
 
 			if r := lb.translateWaypointRoute(virtualService, http, match, listenPort); r != nil {
+				istio_route.ApplyPerRouteAuthPolicy(r, origin, authzOpts)
 				out = append(out, r)
 				// This is a catch all path. Routes are matched in order, so we will never go beyond this match
 				// As an optimization, we can just stop sending any more routes here.
@@ -1269,8 +1303,8 @@ func (lb *ListenerBuilder) translateWaypointRoute(
 		LookupService:             lb.serviceForHostname,
 		LookupDestinationCluster:  lb.getWaypointDestinationCluster,
 		LookupHash: func(destination *networking.HTTPRouteDestination) *networking.LoadBalancerSettings_ConsistentHashLB {
-			lb, _ := istio_route.HashForHTTPDestination(lb.push, lb.node, destination)
-			return lb
+			dr := lb.waypointDestinationRule(host.Name(destination.GetDestination().GetHost()))
+			return istio_route.HashForDestinationRule(dr, destination)
 		},
 	}
 	return istio_route.TranslateRoute(
@@ -1282,6 +1316,17 @@ func (lb *ListenerBuilder) translateWaypointRoute(
 		meshGateway,
 		opts,
 	)
+}
+
+// waypointDestinationRule resolves the DestinationRule the same way CDS does for the cluster the
+// waypoint sends to: services attached to this waypoint get inbound-vip clusters, everything else
+// outbound. The direction-to-rule mapping itself is shared with EDS.
+func (lb *ListenerBuilder) waypointDestinationRule(hostname host.Name) *model.ConsolidatedDestRule {
+	dir := model.TrafficDirectionOutbound
+	if _, f := lb.waypointSvcs[hostname]; f {
+		dir = model.TrafficDirectionInboundVIP
+	}
+	return endpoints.DestinationRuleForCluster(lb.node, dir, hostname)
 }
 
 // getWaypointDestinationCluster generates a cluster name for the route. If the destination is invalid
@@ -1307,10 +1352,8 @@ func (lb *ListenerBuilder) getWaypointDestinationCluster(destination *networking
 
 	subset := portToSubset(service, port, destination)
 	if service != nil {
-		_, wps := findWaypointResources(lb.node, lb.push)
-		_, f := wps.services[service.Hostname]
-		if !f {
-			// this waypoint proxy isn't responsible for this service so we use outbound; TODO quicker lookup
+		if _, f := lb.waypointSvcs[service.Hostname]; !f {
+			// this waypoint proxy isn't responsible for this service so we use outbound
 			dir, subset = model.TrafficDirectionOutbound, destination.Subset
 		}
 	}

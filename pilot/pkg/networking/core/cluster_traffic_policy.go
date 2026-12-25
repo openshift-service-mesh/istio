@@ -17,6 +17,7 @@ package core
 import (
 	"math"
 	"strconv"
+	"sync/atomic"
 
 	cluster "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
 	matcher "github.com/envoyproxy/go-control-plane/envoy/config/common/matcher/v3"
@@ -57,23 +58,33 @@ func (cb *ClusterBuilder) applyTrafficPolicy(service *model.Service, opts buildC
 	}
 	cb.applyConnectionPool(opts.mesh, opts.mutable, connectionPool, retryBudget)
 	if opts.direction != model.TrafficDirectionInbound {
-		applyOutlierDetection(service, opts.mutable.cluster, outlierDetection)
-		if outlierDetection != nil && len(outlierDetection.OutlierDetectionHttpErrorCodes) > 0 {
-			applyOutlierDetectionErrorCodes(opts.mutable, outlierDetection.OutlierDetectionHttpErrorCodes)
+		// A headless HBONE cluster has one endpoint, connect_originate, for all pods of the Service, so outlier
+		// detection and load balancing are not applied:
+		//   - Outlier detection would count the errors of all pods against the one endpoint. Istio disables the
+		//     panic threshold by default (see applyOutlierDetection), and Envoy always ejects at least one host,
+		//     so an ejection would stop all traffic to the Service.
+		//   - Load balancing has no effect with one endpoint. Some settings break the cluster: PASSTHROUGH
+		//     changes it back to ORIGINAL_DST, and locality distribute removes the endpoint, which has no locality.
+		if !opts.mutable.headlessHBONE {
+			applyOutlierDetection(service, opts.mutable.cluster, outlierDetection)
+			if outlierDetection != nil && len(outlierDetection.OutlierDetectionHttpErrorCodes) > 0 {
+				applyOutlierDetectionErrorCodes(opts.mutable, outlierDetection.OutlierDetectionHttpErrorCodes)
+			}
+			enableSelfDiscovery := cb.proxyMetadata != nil && bool(cb.proxyMetadata.EnableSelfDiscovery)
+			applyLoadBalancer(
+				service, opts.mutable.cluster, loadBalancer, opts.port, cb.locality,
+				cb.proxyLabels, opts.mesh, opts.mutable.dnsWrappedLocalityLbEndpoints,
+				cb.proxyType, cb.proxyID, enableSelfDiscovery, cb.selfDiscoveryWarned,
+			)
 		}
-		enableSelfDiscovery := cb.proxyMetadata != nil && bool(cb.proxyMetadata.EnableSelfDiscovery)
-		applyLoadBalancer(
-			service, opts.mutable.cluster, loadBalancer, opts.port, cb.locality,
-			cb.proxyLabels, opts.mesh, opts.mutable.dnsWrappedLocalityLbEndpoints,
-			cb.proxyType, cb.proxyID, enableSelfDiscovery,
-		)
 		if opts.clusterMode != SniDnatClusterMode {
 			autoMTLSEnabled := opts.mesh.GetEnableAutoMtls().Value
 			tls, mtlsCtxType := cb.buildUpstreamTLSSettings(tls, opts.serviceAccounts, opts.istioMtlsSni,
 				autoMTLSEnabled, opts.meshExternal, opts.serviceMTLSMode)
 			cb.applyUpstreamTLSSettings(&opts, tls, mtlsCtxType)
 			cb.applyUpstreamProxyProtocol(&opts, proxyProtocol)
-			if cb.hboneConnectWaitEligible(opts.mutable.cluster, service, opts.policy) {
+			if cb.hboneConnectWaitEligible(opts.mutable.cluster, service, opts.policy) ||
+				(opts.mutable.headlessHBONE && cb.hboneConnectWait && hboneConnectWaitPolicyEligible(opts.policy)) {
 				for _, match := range opts.mutable.cluster.TransportSocketMatches {
 					if match.Name == "hbone" {
 						match.TransportSocket = util.FullMetadataPassthroughHBONEOriginationAdapterTransportSocket()
@@ -331,6 +342,7 @@ func applyLoadBalancer(
 	proxyType model.NodeType,
 	proxyID string,
 	enableSelfDiscovery bool,
+	selfDiscoveryWarned *atomic.Bool,
 ) {
 	// DFP clusters (DYNAMIC_DNS ServiceEntries) use CLUSTER_PROVIDED LB policy
 	if c.LbPolicy == cluster.Cluster_CLUSTER_PROVIDED {
@@ -356,7 +368,7 @@ func applyLoadBalancer(
 	}
 	lbSettings.ApplyToCluster(
 		c, wrappedLocalityLbEndpoints, locality, proxyLabels,
-		proxyType == model.Waypoint, proxyID, enableSelfDiscovery,
+		proxyType == model.Waypoint, proxyID, enableSelfDiscovery, selfDiscoveryWarned,
 	)
 
 	if c.GetType() == cluster.Cluster_ORIGINAL_DST {

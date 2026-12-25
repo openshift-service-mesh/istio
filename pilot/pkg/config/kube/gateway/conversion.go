@@ -1262,7 +1262,7 @@ func buildDestination(ctx RouteContext, to k8s.BackendRef, ns string,
 			return nil, nil, &ConfigError{Reason: InvalidDestination, Message: "namespace may not be set with Hostname type"}
 		}
 		hostname = string(to.Name)
-		if ctx.LookupHostname(hostname, namespace) == nil {
+		if ctx.LookupVisibleHostname(hostname, namespace) == nil {
 			invalidBackendErr = &ConfigError{Reason: InvalidDestinationNotFound, Message: fmt.Sprintf("backend(%s) not found", hostname)}
 		}
 	case config.GroupVersionKind{Group: features.MCSAPIGroup, Kind: "ServiceImport"}:
@@ -1842,6 +1842,17 @@ type parentInfo struct {
 	SectionName k8s.SectionName
 	Port        k8s.PortNumber
 	Protocol    k8s.ProtocolType
+}
+
+// Equals reports whether two parentInfo values are equivalent.
+func (p parentInfo) Equals(other parentInfo) bool {
+	return p.InternalName == other.InternalName &&
+		p.OriginalHostname == other.OriginalHostname &&
+		p.SectionName == other.SectionName &&
+		p.Port == other.Port &&
+		p.Protocol == other.Protocol &&
+		slices.Equal(p.Hostnames, other.Hostnames) &&
+		slices.EqualFunc(p.AllowedKinds, other.AllowedKinds, gatewaycommon.RouteGroupKindEqual)
 }
 
 // routeParentReference holds information about a route's parent reference

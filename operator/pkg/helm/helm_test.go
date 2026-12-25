@@ -28,15 +28,17 @@ import (
 	"helm.sh/helm/v4/pkg/chart/common"
 	commonutil "helm.sh/helm/v4/pkg/chart/common/util"
 	"helm.sh/helm/v4/pkg/engine"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/yaml"
 
 	"istio.io/istio/istioctl/pkg/install/k8sversion"
 	"istio.io/istio/manifests"
 	"istio.io/istio/operator/pkg/manifest"
 	operatortest "istio.io/istio/operator/pkg/test"
-	"istio.io/istio/operator/pkg/util"
 	"istio.io/istio/operator/pkg/values"
 	tutil "istio.io/istio/pilot/test/util"
+	"istio.io/istio/pkg/test/util/assert"
 	"istio.io/istio/pkg/test/util/yml"
 )
 
@@ -49,14 +51,14 @@ type testCase struct {
 	isUpgrade   bool
 }
 
-func renderWithOptions(releaseName, namespace, directory string, iop values.Map, isUpgrade bool) ([]manifest.Manifest, util.Errors, error) {
+func renderWithOptions(releaseName, namespace, directory string, iop values.Map, isUpgrade bool) ([]manifest.Manifest, error) {
 	vals, _ := iop.GetPathMap("spec.values")
 	installPackagePath := iop.GetPathString("spec.installPackagePath")
 	f := manifests.BuiltinOrDir(installPackagePath)
 	path := pathJoin("charts", directory)
 	chrt, err := loadChart(f, path)
 	if err != nil {
-		return nil, nil, fmt.Errorf("load chart: %v", err)
+		return nil, fmt.Errorf("load chart: %v", err)
 	}
 
 	options := common.ReleaseOptions{
@@ -72,19 +74,17 @@ func renderWithOptions(releaseName, namespace, directory string, iop values.Map,
 
 	helmVals, err := commonutil.ToRenderValues(chrt, vals, options, &caps)
 	if err != nil {
-		return nil, nil, fmt.Errorf("converting values: %v", err)
+		return nil, fmt.Errorf("converting values: %v", err)
 	}
 
 	files, err := engine.Render(chrt, helmVals)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 
-	var warnings Warnings
 	keys := make([]string, 0, len(files))
-	for k, v := range files {
+	for k := range files {
 		if strings.HasSuffix(k, NotesFileNameSuffix) {
-			warnings = extractWarnings(v)
 			continue
 		}
 		keys = append(keys, k)
@@ -96,8 +96,7 @@ func renderWithOptions(releaseName, namespace, directory string, iop values.Map,
 		results = append(results, yml.SplitString(files[k])...)
 	}
 
-	mfs, err := manifest.Parse(results)
-	return mfs, warnings, err
+	return manifest.Parse(results)
 }
 
 func TestRender(t *testing.T) {
@@ -108,6 +107,20 @@ func TestRender(t *testing.T) {
 			namespace:   "istio-ingress",
 			chartName:   "gateway",
 			diffSelect:  "Deployment:*:istio-ingress",
+		},
+		{
+			desc:        "gateway-resource-group-shared",
+			releaseName: "istio-ingress",
+			namespace:   "istio-ingress",
+			chartName:   "gateway",
+			diffSelect:  "*:*:*",
+		},
+		{
+			desc:        "gateway-resource-group-workload",
+			releaseName: "istio-ingress-us-east-1a",
+			namespace:   "istio-ingress",
+			chartName:   "gateway",
+			diffSelect:  "*:*:*",
 		},
 		{
 			desc:        "gateway-daemonset-update-strategy",
@@ -171,6 +184,21 @@ func TestRender(t *testing.T) {
 			namespace:   "istio-system",
 			chartName:   "istio-control/istio-discovery",
 			diffSelect:  "Service:*:istiod",
+		},
+		{
+			desc:        "istiod-resource-group-shared",
+			releaseName: "istio-shared",
+			namespace:   "istio-system",
+			chartName:   "istio-control/istio-discovery",
+			diffSelect: "Deployment:*:*,HorizontalPodAutoscaler:*:*,Service:*:*,PodDisruptionBudget:*:*,ServiceAccount:*:*,Role:*:*,RoleBinding:*:*," +
+				"ClusterRole:*,ClusterRoleBinding:*,MutatingWebhookConfiguration:*:*,ValidatingWebhookConfiguration:*:*",
+		},
+		{
+			desc:        "istiod-resource-group-workload",
+			releaseName: "istio-us-east-1a",
+			namespace:   "istio-system",
+			chartName:   "istio-control/istio-discovery",
+			diffSelect:  "*:*:*",
 		},
 		{
 			desc:        "istiod-pdb-default",
@@ -250,6 +278,13 @@ func TestRender(t *testing.T) {
 			diffSelect:  "Service:*:istio-eastwest",
 		},
 		{
+			desc:        "gateway-network-gateway-networkpolicy",
+			releaseName: "istio-eastwest",
+			namespace:   "istio-system",
+			chartName:   "gateway",
+			diffSelect:  "NetworkPolicy:*:istio-eastwest",
+		},
+		{
 			desc:        "gateway-dns-config",
 			releaseName: "istio-ingress",
 			namespace:   "istio-ingress",
@@ -279,6 +314,20 @@ func TestRender(t *testing.T) {
 		},
 		{
 			desc:        "ztunnel-cluster-domain-proxy-metadata-override",
+			releaseName: "ztunnel",
+			namespace:   "istio-system",
+			chartName:   "ztunnel",
+			diffSelect:  "DaemonSet:*:ztunnel",
+		},
+		{
+			desc:        "ztunnel-digest-tag-variant",
+			releaseName: "ztunnel",
+			namespace:   "istio-system",
+			chartName:   "ztunnel",
+			diffSelect:  "DaemonSet:*:ztunnel",
+		},
+		{
+			desc:        "ztunnel-plain-tag-variant",
 			releaseName: "ztunnel",
 			namespace:   "istio-system",
 			chartName:   "ztunnel",
@@ -410,7 +459,7 @@ func TestRender(t *testing.T) {
 			if err := yaml.Unmarshal(data, &vals); err != nil {
 				t.Fatalf("error %s: %s", err, inPath)
 			}
-			m, _, err := renderWithOptions(tc.releaseName, tc.namespace, tc.chartName, vals, tc.isUpgrade)
+			m, err := renderWithOptions(tc.releaseName, tc.namespace, tc.chartName, vals, tc.isUpgrade)
 			require.NoError(t, err)
 
 			b := strings.Builder{}
@@ -434,6 +483,54 @@ func TestRender(t *testing.T) {
 			if got != want {
 				t.Fatal(cmp.Diff(got, want))
 			}
+		})
+	}
+}
+
+func renderObject(t *testing.T, chart, kind, name string, spec values.Map, out any) {
+	t.Helper()
+	manifests, err := renderWithOptions("istio", "istio-system", chart, values.Map{"spec": values.Map{"values": spec}}, false)
+	assert.NoError(t, err)
+	for _, m := range manifests {
+		if m.GetKind() == kind && m.GetName() == name {
+			assert.NoError(t, yaml.Unmarshal([]byte(m.Content), out))
+			return
+		}
+	}
+	t.Fatalf("%s/%s not rendered", kind, name)
+}
+
+func TestInjectorValuesCRLConfigMapName(t *testing.T) {
+	cm := &corev1.ConfigMap{}
+	renderObject(t, "istio-control/istio-discovery", "ConfigMap", "istio-sidecar-injector",
+		values.Map{"pilot": values.Map{"crlConfigMapName": "mesh-ca-crl"}}, cm)
+
+	injected := values.Map{}
+	assert.NoError(t, yaml.Unmarshal([]byte(cm.Data["values"]), &injected))
+	assert.Equal(t, injected.GetPathString("pilot.crlConfigMapName"), "mesh-ca-crl")
+}
+
+func TestZtunnelCRLConfigMapName(t *testing.T) {
+	cases := []struct {
+		name   string
+		values values.Map
+		want   string
+	}{
+		{name: "default", values: values.Map{}, want: "istio-ca-crl"},
+		{name: "custom", values: values.Map{"peerCaCrl": values.Map{"configMapName": "mesh-ca-crl"}}, want: "mesh-ca-crl"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ds := &appsv1.DaemonSet{}
+			renderObject(t, "ztunnel", "DaemonSet", "ztunnel", tc.values, ds)
+
+			got := ""
+			for _, v := range ds.Spec.Template.Spec.Volumes {
+				if v.Name == "crl-volume" {
+					got = v.ConfigMap.Name
+				}
+			}
+			assert.Equal(t, got, tc.want)
 		})
 	}
 }

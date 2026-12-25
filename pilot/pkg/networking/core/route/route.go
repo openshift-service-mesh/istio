@@ -45,6 +45,7 @@ import (
 	"istio.io/istio/pilot/pkg/networking/util"
 	authz "istio.io/istio/pilot/pkg/security/authz/model"
 	"istio.io/istio/pilot/pkg/util/protoconv"
+	xdsfilters "istio.io/istio/pilot/pkg/xds/filters"
 	"istio.io/istio/pkg/config"
 	"istio.io/istio/pkg/config/constants"
 	"istio.io/istio/pkg/config/gateway/kube"
@@ -322,6 +323,7 @@ func buildSidecarVirtualHostForService(svc *model.Service,
 	cluster := model.BuildSubsetKey(model.TrafficDirectionOutbound, "", svc.Hostname, port.Port)
 	traceOperation := telemetry.TraceOperation(string(svc.Hostname), port.Port)
 	httpRoute := BuildDefaultHTTPOutboundRoute(cluster, traceOperation, push.Mesh)
+	ApplyDynamicDNSTargetPort(push, httpRoute, svc, port.Port)
 
 	// if this host has no virtualservice, the consistentHash on its destinationRule will be useless
 	hashPolicy := ConsistentHashToHashPolicy(hash)
@@ -408,7 +410,7 @@ func BuildHTTPRoutesForVirtualService(
 
 	out := make([]*route.Route, 0, len(vs.Http))
 
-	origins, err := httpRouteOrigins(virtualService, len(vs.Http))
+	origins, err := HTTPRouteOrigins(virtualService, len(vs.Http))
 	if err != nil {
 		return nil, err
 	}
@@ -421,14 +423,14 @@ func BuildHTTPRoutesForVirtualService(
 		}
 		if len(http.Match) == 0 {
 			if r := TranslateRoute(node, http, nil, listenPort, virtualService, gatewayNames, opts); r != nil {
-				applyPerRouteAuthPolicy(r, origin, opts)
+				ApplyPerRouteAuthPolicy(r, origin, opts)
 				out = append(out, r)
 			}
 			catchall = true
 		} else {
 			for _, match := range http.Match {
 				if r := TranslateRoute(node, http, match, listenPort, virtualService, gatewayNames, opts); r != nil {
-					applyPerRouteAuthPolicy(r, origin, opts)
+					ApplyPerRouteAuthPolicy(r, origin, opts)
 					out = append(out, r)
 					// This is a catch all path. Routes are matched in order, so we will never go beyond this match
 					// As an optimization, we can just stop sending any more routes here.
@@ -450,9 +452,9 @@ func BuildHTTPRoutesForVirtualService(
 	return out, nil
 }
 
-// httpRouteOrigins returns the HTTPRoute each of the VirtualService's routes was generated from,
+// HTTPRouteOrigins returns the HTTPRoute each of the VirtualService's routes was generated from,
 // or nil for VirtualServices that did not come from an HTTPRoute.
-func httpRouteOrigins(virtualService config.Config, routeCount int) ([]types.NamespacedName, error) {
+func HTTPRouteOrigins(virtualService config.Config, routeCount int) ([]types.NamespacedName, error) {
 	if !features.EnableGatewayAPIHTTPRouteAuth {
 		return nil, nil
 	}
@@ -472,7 +474,7 @@ func httpRouteOrigins(virtualService config.Config, routeCount int) ([]types.Nam
 	return origins, nil
 }
 
-func applyPerRouteAuthPolicy(r *route.Route, origin types.NamespacedName, opts RouteOptions) {
+func ApplyPerRouteAuthPolicy(r *route.Route, origin types.NamespacedName, opts RouteOptions) {
 	if opts.BuildPerRouteAuthConfig == nil {
 		return
 	}
@@ -708,7 +710,10 @@ func applyHTTPRouteDestination(
 
 	consistentHash := false
 	if len(in.Route) == 1 {
-		hostnames = append(hostnames, processDestination(in.Route[0], opts, listenerPort, out, action))
+		hostname := processDestination(in.Route[0], opts, listenerPort, out, action)
+		hostnames = append(hostnames, hostname)
+		_, _, _, port := model.ParseSubsetKey(action.GetCluster())
+		ApplyDynamicDNSTargetPort(opts.Push, out, opts.LookupService(hostname), port)
 		hash := opts.LookupHash(in.Route[0])
 		consistentHash = hash != nil
 		if cfg, ok := infPoolCfg[in.Route[0].GetDestination().GetHost()]; ok {
@@ -736,6 +741,14 @@ func applyHTTPRouteDestination(
 					wellknown.HTTPExternalProcessing: extProcDisabled,
 				}
 			}
+			_, _, _, port := model.ParseSubsetKey(destinationweight.Name)
+			if target, ok := opts.LookupService(hostname).DynamicDNSTargetPort(port); ok {
+				if destinationweight.TypedPerFilterConfig == nil {
+					destinationweight.TypedPerFilterConfig = make(map[string]*anypb.Any)
+				}
+				destinationweight.TypedPerFilterConfig[xdsfilters.DynamicDNSTargetPortFilterName] = opts.Push.DynamicDNSTargetPortConfig(target,
+					xdsfilters.BuildDynamicDNSTargetPortPerRoute)
+			}
 			weighted = append(weighted, destinationweight)
 			hostnames = append(hostnames, hostname)
 		}
@@ -747,6 +760,18 @@ func applyHTTPRouteDestination(
 	}
 	action.RetryPolicy = retry.ConvertPolicy(policy, consistentHash)
 	return hostnames
+}
+
+// ApplyDynamicDNSTargetPort makes a route to a port of svc connect to its targetPort, if svc needs that.
+func ApplyDynamicDNSTargetPort(push *model.PushContext, r *route.Route, svc *model.Service, port int) {
+	target, ok := svc.DynamicDNSTargetPort(port)
+	if !ok {
+		return
+	}
+	if r.TypedPerFilterConfig == nil {
+		r.TypedPerFilterConfig = make(map[string]*anypb.Any)
+	}
+	r.TypedPerFilterConfig[xdsfilters.DynamicDNSTargetPortFilterName] = push.DynamicDNSTargetPortConfig(target, xdsfilters.BuildDynamicDNSTargetPortPerRoute)
 }
 
 // extProcDisabled turns ext_proc off for one backend. Used for a backend that shares a route
@@ -1686,13 +1711,21 @@ func HashForHTTPDestination(push *model.PushContext, node *model.Proxy,
 		return nil, nil
 	}
 
-	destination := dst.GetDestination()
-	mergedDR := node.SidecarScope.DestinationRule(model.TrafficDirectionOutbound, node, host.Name(destination.Host))
+	mergedDR := node.SidecarScope.DestinationRule(model.TrafficDirectionOutbound, node, host.Name(dst.GetDestination().GetHost()))
+	return HashForDestinationRule(mergedDR, dst), mergedDR
+}
+
+// HashForDestinationRule returns the ConsistentHashLB for the HTTP route destination from an
+// already resolved merged DestinationRule.
+func HashForDestinationRule(mergedDR *model.ConsolidatedDestRule,
+	dst *networking.HTTPRouteDestination,
+) *networking.LoadBalancerSettings_ConsistentHashLB {
 	destinationRule := mergedDR.GetRule()
 	if destinationRule == nil {
-		return nil, nil
+		return nil
 	}
 
+	destination := dst.GetDestination()
 	rule := destinationRule.Spec.(*networking.DestinationRule)
 
 	consistentHash := rule.GetTrafficPolicy().GetLoadBalancer().GetConsistentHash()
@@ -1717,7 +1750,7 @@ func HashForHTTPDestination(push *model.PushContext, node *model.Proxy,
 	case plsHash != nil:
 		consistentHash = plsHash
 	}
-	return consistentHash, mergedDR
+	return consistentHash
 }
 
 // SortVHostRoutes moves the catch all routes alone to the end, while retaining

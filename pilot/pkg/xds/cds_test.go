@@ -218,12 +218,8 @@ func TestSAN(t *testing.T) {
 				}
 				cluster.GetTransportSocket().GetTypedConfig()
 				tl := xdstest.UnmarshalAny[tls.UpstreamTlsContext](t, cluster.GetTransportSocket().GetTypedConfig())
-				names := sets.New[string]()
-				// nolint: staticcheck
-				for _, n := range tl.GetCommonTlsContext().GetCombinedValidationContext().GetDefaultValidationContext().GetMatchSubjectAltNames() {
-					names.Insert(n.GetExact())
-				}
-				assert.Equal(t, sets.SortedList(names), sets.SortedList(sets.New(sans...)))
+				vc := tl.GetCommonTlsContext().GetCombinedValidationContext().GetDefaultValidationContext()
+				assert.Equal(t, xdstest.ExtractSubjectAltNames(vc, sans...), sets.SortedList(sets.New(sans...)))
 			}
 			// Run multiple assertions to verify idempotency; previous versions had issues here.
 			for i := 0; i < 2; i++ {
@@ -325,4 +321,60 @@ spec:
 			"example.com:80",
 		},
 	})
+}
+
+func TestGatewayCDSPushOnGatewayUpdate(t *testing.T) {
+	gw1 := config.Config{
+		Meta: config.Meta{
+			GroupVersionKind: gvk.Gateway,
+			Name:             "gw1",
+			Namespace:        "default",
+		},
+		Spec: &networking.Gateway{
+			Selector: map[string]string{"app": "ingressgateway"},
+			Servers: []*networking.Server{{
+				Port:  &networking.Port{Number: 80, Name: "http", Protocol: "HTTP"},
+				Hosts: []string{"a.example.com"},
+			}},
+		},
+	}
+
+	s := xds.NewFakeDiscoveryServer(t, xds.FakeOptions{
+		Configs: []config.Config{gw1},
+	})
+	ads := s.ConnectADS().
+		WithType(v3.ClusterType).
+		WithID("router~1.1.1.1~ingressgateway.default~default.svc.cluster.local").
+		WithMetadata(model.NodeMetadata{
+			Labels: map[string]string{"app": "ingressgateway"},
+		})
+	ads.RequestResponseAck(t, nil)
+
+	// Editing only the existing Gateway's hosts does not affect clusters, so CDS is skipped.
+	gw1Updated := gw1.DeepCopy()
+	gw1Updated.Spec.(*networking.Gateway).Servers[0].Hosts = []string{"a.example.com", "b.example.com"}
+	if _, err := s.Store().Update(gw1Updated); err != nil {
+		t.Fatal(err)
+	}
+	ads.ExpectNoResponse(t)
+
+	// Adding a second Gateway selecting the same proxy changes GatewayNames and triggers CDS.
+	gw2 := config.Config{
+		Meta: config.Meta{
+			GroupVersionKind: gvk.Gateway,
+			Name:             "gw2",
+			Namespace:        "default",
+		},
+		Spec: &networking.Gateway{
+			Selector: map[string]string{"app": "ingressgateway"},
+			Servers: []*networking.Server{{
+				Port:  &networking.Port{Number: 8080, Name: "http-2", Protocol: "HTTP"},
+				Hosts: []string{"c.example.com"},
+			}},
+		},
+	}
+	if _, err := s.Store().Create(gw2); err != nil {
+		t.Fatal(err)
+	}
+	ads.ExpectResponse(t)
 }
