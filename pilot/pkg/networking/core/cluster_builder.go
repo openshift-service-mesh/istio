@@ -17,6 +17,7 @@ package core
 import (
 	"fmt"
 	"math"
+	"sync/atomic"
 	"time"
 
 	cluster "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
@@ -108,6 +109,9 @@ type clusterWrapper struct {
 	httpProtocolOptions *http.HttpProtocolOptions
 	// isDFPCluster indicates whether the cluster is a dynamic forward proxy cluster
 	isDFPCluster bool
+	// headlessHBONE indicates a sidecar's outbound cluster of a headless Kubernetes service that tunnels to the
+	// dialed pod address over HBONE, through connect_originate. See https://github.com/istio/istio/issues/54921.
+	headlessHBONE bool
 
 	// dnsWrappedLocalityLbEndpoints are the locality lb endpoints wrapped with IstioEndpoints, one
 	// entry per locality group. It is used to do failover priority label match with proxy labels.
@@ -147,12 +151,19 @@ type ClusterBuilder struct {
 	proxyView          model.ProxyView     // Proxy view of endpoints.
 	proxyIPAddresses   []string            // IP addresses on which proxy is listening on.
 	configNamespace    string              // Proxy config namespace.
+
+	gatewayClientCredential string
+
 	// PushRequest to look for updates.
 	req                       *model.PushRequest
 	cache                     model.XdsCache
 	credentialSocketExist     bool
 	fileCredentialSocketExist bool
 	connectionSettings        *meshconfig.ProxyConfig_ConnectionSettings
+
+	// selfDiscoveryWarned is the SelfDiscoveryWarned flag of the proxy. It only selects the level of
+	// a log line and does not change the clusters, so it is not a part of clusterCache.
+	selfDiscoveryWarned *atomic.Bool
 }
 
 // NewClusterBuilder builds an instance of ClusterBuilder.
@@ -175,6 +186,11 @@ func NewClusterBuilder(proxy *model.Proxy, req *model.PushRequest, cache model.X
 		configNamespace:    proxy.ConfigNamespace,
 		req:                req,
 		cache:              cache,
+
+		selfDiscoveryWarned: proxy.SelfDiscoveryWarned,
+	}
+	if proxy.Type == model.Router && proxy.MergedGateway != nil {
+		cb.gatewayClientCredential = proxy.MergedGateway.BackendClientCredential
 	}
 	if proxy.Metadata != nil {
 		if proxy.Metadata.TLSClientCertChain != "" {
@@ -312,17 +328,25 @@ func (cb *ClusterBuilder) buildSubsetCluster(
 
 	isPassthrough := subset.GetTrafficPolicy().GetLoadBalancer().GetSimple() == networking.LoadBalancerSettings_PASSTHROUGH
 	clusterType := opts.mutable.cluster.GetType()
-	if isPassthrough {
-		clusterType = cluster.Cluster_ORIGINAL_DST
-	}
-	if !(isPassthrough || clusterType == cluster.Cluster_EDS) {
-		lbEndpoints = endpointBuilder.WithSubset(subset.Name).FromServiceEndpoints()
+	// The subsets of a headless HBONE cluster are headless HBONE clusters too.
+	headlessHBONE := opts.mutable.headlessHBONE && opts.clusterMode == DefaultClusterMode
+	if headlessHBONE {
+		clusterType = cluster.Cluster_STATIC
+		lbEndpoints = headlessHBONEEndpoints()
+	} else {
+		if isPassthrough {
+			clusterType = cluster.Cluster_ORIGINAL_DST
+		}
+		if !(isPassthrough || clusterType == cluster.Cluster_EDS) {
+			lbEndpoints = endpointBuilder.WithSubset(subset.Name).FromServiceEndpoints()
+		}
 	}
 
 	subsetCluster := cb.buildCluster(subsetClusterName, clusterType, lbEndpoints, model.TrafficDirectionOutbound, opts.port, service, nil, subset.Name)
 	if subsetCluster == nil {
 		return nil
 	}
+	subsetCluster.headlessHBONE = headlessHBONE
 
 	// Apply traffic policy for subset cluster with the destination rule traffic policy.
 	opts.mutable = subsetCluster
@@ -341,7 +365,7 @@ func (cb *ClusterBuilder) buildSubsetCluster(
 	maybeApplyEdsConfig(subsetCluster.cluster)
 
 	cb.applyMetadataExchange(opts.mutable.cluster)
-	cb.maybeApplyBaggageMetadataDiscovery(opts.mutable.cluster)
+	cb.maybeApplyBaggageMetadataDiscovery(opts.mutable)
 
 	// Add the DestinationRule+subsets metadata. Metadata here is generated on a per-cluster
 	// basis in buildCluster, so we can just insert without a copy.
@@ -393,6 +417,7 @@ func (cb *ClusterBuilder) applyDestinationRule(mc *clusterWrapper, clusterMode C
 	}
 
 	if clusterMode == DefaultClusterMode {
+		opts.gatewayClientCredential = cb.gatewayClientCredential
 		opts.serviceAccounts = serviceAccounts
 		// For DFP clusters, we use auto_sni instead of static SNI
 		if !mc.isDFPCluster {
@@ -401,7 +426,8 @@ func (cb *ClusterBuilder) applyDestinationRule(mc *clusterWrapper, clusterMode C
 		opts.meshExternal = service.MeshExternal
 		opts.serviceRegistry = service.Attributes.ServiceRegistry
 		opts.serviceMTLSMode = cb.req.Push.BestEffortInferServiceMTLSMode(cb.sidecarScope.AuthnPolicies, destinationRule.GetTrafficPolicy(), service, port)
-		opts.allInstancesHBONE = cb.req.Push.AllInstancesSupportHBONE(service, port)
+		// The headless transport annotation states that every pod accepts HBONE.
+		opts.allInstancesHBONE = mc.headlessHBONE || cb.req.Push.AllInstancesSupportHBONE(service, port)
 	}
 
 	if destRule != nil {
@@ -415,7 +441,7 @@ func (cb *ClusterBuilder) applyDestinationRule(mc *clusterWrapper, clusterMode C
 	maybeApplyEdsConfig(mc.cluster)
 
 	cb.applyMetadataExchange(opts.mutable.cluster)
-	cb.maybeApplyBaggageMetadataDiscovery(opts.mutable.cluster)
+	cb.maybeApplyBaggageMetadataDiscovery(opts.mutable)
 
 	if service.MeshExternal || opts.allInstancesHBONE {
 		// Conditionally skips based on config
@@ -465,9 +491,9 @@ func (cb *ClusterBuilder) applyMetadataExchange(c *cluster.Cluster) {
 	}
 }
 
-func (cb *ClusterBuilder) maybeApplyBaggageMetadataDiscovery(c *cluster.Cluster) {
-	if cb.sendHbone && c.GetType() == cluster.Cluster_EDS {
-		applyBaggageMetadataDiscovery(c)
+func (cb *ClusterBuilder) maybeApplyBaggageMetadataDiscovery(c *clusterWrapper) {
+	if cb.sendHbone && (c.cluster.GetType() == cluster.Cluster_EDS || c.headlessHBONE) {
+		applyBaggageMetadataDiscovery(c.cluster)
 	}
 }
 

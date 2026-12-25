@@ -16,6 +16,7 @@ package ca
 
 import (
 	"istio.io/istio/pkg/monitoring"
+	caerror "istio.io/istio/security/pkg/pki/error"
 )
 
 const (
@@ -33,6 +34,11 @@ var (
 	authnErrorCounts = monitoring.NewSum(
 		"citadel_server_authentication_failure_count",
 		"The number of authentication failures.",
+	)
+
+	authnBackendErrorCounts = monitoring.NewSum(
+		"citadel_server_authentication_backend_failures_total",
+		"The number of authentication failures caused by backend errors.",
 	)
 
 	csrParsingErrorCounts = monitoring.NewSum(
@@ -64,6 +70,10 @@ var (
 		"The time remaining, in seconds, before the root cert will expire. "+
 			"A negative value indicates the cert is expired.",
 	)
+	crlNextUpdateTimestamp = monitoring.NewGauge(
+		"citadel_server_crl_next_update_timestamp",
+		"The earliest nextUpdate, as a unix timestamp in seconds, of the plugged-in CA CRLs. 0 if there is no CRL or it has no nextUpdate.",
+	)
 	certChainExpiryTimestamp = monitoring.NewGauge(
 		"citadel_server_cert_chain_expiry_timestamp",
 		"The unix timestamp, in seconds, when Istio generated cert chain will expire.",
@@ -79,6 +89,7 @@ var (
 type monitoringMetrics struct {
 	CSR               monitoring.Metric
 	AuthnError        monitoring.Metric
+	AuthnBackendError monitoring.Metric
 	Success           monitoring.Metric
 	CSRError          monitoring.Metric
 	IDExtractionError monitoring.Metric
@@ -90,6 +101,7 @@ func newMonitoringMetrics() monitoringMetrics {
 	return monitoringMetrics{
 		CSR:               csrCounts,
 		AuthnError:        authnErrorCounts,
+		AuthnBackendError: authnBackendErrorCounts,
 		Success:           successCounts,
 		CSRError:          csrParsingErrorCounts,
 		IDExtractionError: idExtractionErrorCounts,
@@ -99,4 +111,19 @@ func newMonitoringMetrics() monitoringMetrics {
 
 func (m *monitoringMetrics) GetCertSignError(err string) monitoring.Metric {
 	return m.certSignErrors.With(errorTag.Value(err))
+}
+
+func (m *monitoringMetrics) initCounters() {
+	m.CSR.Record(0)
+	m.AuthnError.Record(0)
+	m.AuthnBackendError.Record(0)
+	m.Success.Record(0)
+	for _, errType := range []caerror.ErrType{
+		caerror.CANotReady,
+		caerror.CSRError,
+		caerror.TTLError,
+		caerror.CertGenError,
+	} {
+		m.GetCertSignError(caerror.NewError(errType, nil).ErrorType()).Record(0)
+	}
 }

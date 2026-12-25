@@ -19,6 +19,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"sync/atomic"
 
 	cluster "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
 	core "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
@@ -66,8 +67,10 @@ type LBSettings interface {
 	// ApplyToCluster configures the cluster's locality LB config (CommonLbConfig) and applies the
 	// locality/zone-aware priorities and weights to its load assignment for the calling proxy.
 	// isWaypoint indicates the proxy is a waypoint, where zone-aware LB is unsupported and falls
-	// back to locality LB. proxyID and enableSelfDiscovery are only used to warn when zone-aware
-	// LB is configured without proxy self-discovery.
+	// back to locality LB. proxyID, enableSelfDiscovery and selfDiscoveryWarned are only used to log
+	// when zone-aware LB is configured without proxy self-discovery. The first such log is a warning
+	// and sets selfDiscoveryWarned (see model.Proxy), and the repeats are at debug level. If
+	// selfDiscoveryWarned is nil, each log is a warning.
 	ApplyToCluster(
 		c *cluster.Cluster,
 		wrappedLocalityLbEndpoints []*WrappedLocalityLbEndpoints,
@@ -76,6 +79,7 @@ type LBSettings interface {
 		isWaypoint bool,
 		proxyID string,
 		enableSelfDiscovery bool,
+		selfDiscoveryWarned *atomic.Bool,
 	)
 }
 
@@ -120,6 +124,7 @@ func (l LocalityLBSettings) ApplyToCluster(
 	_ bool,
 	_ string,
 	_ bool,
+	_ *atomic.Bool,
 ) {
 	// Failover should only be applied with outlier detection, or traffic will never failover.
 	// Conversely, because the default mesh config enables LocalityLbSetting (Enabled:true),
@@ -191,13 +196,14 @@ func (z ZoneAwareLBSettings) ApplyToCluster(
 	isWaypoint bool,
 	proxyID string,
 	enableSelfDiscovery bool,
+	selfDiscoveryWarned *atomic.Bool,
 ) {
 	// Zone-aware LB is not supported for Waypoints; fall back to locality LB. Zone-aware always
 	// forces failover, so preserve that in the fallback (there is no locality setting configured,
 	// as the two are mutually exclusive).
 	if isWaypoint {
 		LocalityLBSettings{Force: true}.ApplyToCluster(
-			c, wrappedLocalityLbEndpoints, locality, proxyLabels, isWaypoint, proxyID, enableSelfDiscovery,
+			c, wrappedLocalityLbEndpoints, locality, proxyLabels, isWaypoint, proxyID, enableSelfDiscovery, selfDiscoveryWarned,
 		)
 		return
 	}
@@ -211,7 +217,13 @@ func (z ZoneAwareLBSettings) ApplyToCluster(
 		return
 	}
 	if !enableSelfDiscovery {
-		log.Warnf("Zone-aware load balancing is enabled for cluster %s, but proxy self-discovery is not enabled on %s", c.Name, proxyID)
+		// This is reached each time such a cluster is built for such a proxy, so warn only the first
+		// time for a proxy connection and log the repeats at debug level.
+		logf := log.Warnf
+		if selfDiscoveryWarned != nil && selfDiscoveryWarned.Swap(true) {
+			logf = log.Debugf
+		}
+		logf("Zone-aware load balancing is enabled for cluster %s, but proxy self-discovery is not enabled on %s", c.Name, proxyID)
 	}
 	c.CommonLbConfig.LocalityConfigSpecifier = &cluster.Cluster_CommonLbConfig_ZoneAwareLbConfig_{
 		ZoneAwareLbConfig: &cluster.Cluster_CommonLbConfig_ZoneAwareLbConfig{

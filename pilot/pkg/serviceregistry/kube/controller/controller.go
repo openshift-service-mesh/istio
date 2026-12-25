@@ -26,6 +26,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	klabels "k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 
 	"istio.io/api/annotation"
 	"istio.io/api/label"
@@ -504,16 +505,20 @@ func (c *Controller) recomputeServiceForPod(pod *v1.Pod) {
 	allServices := c.services.List(pod.Namespace, klabels.Everything())
 	cu := sets.New[model.ConfigKey]()
 	services := getPodServices(allServices, pod)
+	shard := model.ShardKeyFromRegistry(c)
 	for _, svc := range services {
 		hostname := kube.ServiceHostname(svc.Name, svc.Namespace, c.opts.DomainSuffix)
 		c.Lock()
 		conv, f := c.servicesMap[hostname]
 		c.Unlock()
+		c.endpoints.updateEndpointCacheForPod(svc.Name, svc.Namespace, hostname, pod)
 		if !f {
-			return
+			// Converting the service later pushes it but does not rebuild its endpoints, so update the EDS cache now.
+			if endpoints := c.endpoints.buildIstioEndpointsWithService(svc.Name, svc.Namespace, hostname, false); len(endpoints) > 0 {
+				c.opts.XDSUpdater.EDSCacheUpdate(shard, string(hostname), svc.Namespace, endpoints)
+			}
+			continue
 		}
-		shard := model.ShardKeyFromRegistry(c)
-		c.endpoints.updateEndpointCacheForPod(conv, pod)
 		endpoints := c.buildEndpointsForService(conv, false)
 		if len(endpoints) > 0 {
 			c.opts.XDSUpdater.EDSCacheUpdate(shard, string(hostname), svc.Namespace, endpoints)
@@ -1197,6 +1202,12 @@ func (c *Controller) GetProxyServiceTargetsFromMetadata(proxy *model.Proxy) ([]m
 						return nil, fmt.Errorf("failed to find target port for %v: %v", proxy.ID, err)
 					}
 				} else {
+					if port.TargetPort.Type == intstr.String {
+						// A named targetPort cannot be resolved without the pod's ports. Skip it, as
+						// GetProxyServiceTargetsByPod does when no container declares the name;
+						// IntValue() would silently turn the name into port 0.
+						continue
+					}
 					// most likely a VM - we assume the WorkloadEntry won't remap any ports
 					portNum = port.TargetPort.IntValue()
 				}

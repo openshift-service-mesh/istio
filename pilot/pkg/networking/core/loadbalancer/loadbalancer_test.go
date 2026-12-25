@@ -15,7 +15,11 @@
 package loadbalancer
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	cluster "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
@@ -39,6 +43,7 @@ import (
 	"istio.io/istio/pkg/config/schema/gvk"
 	"istio.io/istio/pkg/kube"
 	"istio.io/istio/pkg/kube/krt"
+	"istio.io/istio/pkg/log"
 	"istio.io/istio/pkg/test"
 )
 
@@ -1510,6 +1515,83 @@ func TestApplyZoneAwareLoadBalancer(t *testing.T) {
 		za := &networking.ZoneAwareLoadBalancerSetting{Enabled: wrappers.Bool(true)}
 		ApplyZoneAwareLoadBalancer(nil, nil, proxyLocality, nil, za)
 	})
+}
+
+func TestZoneAwareSelfDiscoveryWarning(t *testing.T) {
+	// Send the log to a file, with debug lines, to count the lines of each level.
+	logFile := filepath.Join(t.TempDir(), "log")
+	opts := log.DefaultOptions()
+	opts.OutputPaths = []string{logFile}
+	opts.SetDefaultOutputLevel(log.DefaultScopeName, log.DebugLevel)
+	if err := log.Configure(opts); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = log.Configure(log.DefaultOptions()) })
+
+	enabled := &networking.ZoneAwareLoadBalancerSetting{Enabled: wrappers.Bool(true)}
+	disabled := &networking.ZoneAwareLoadBalancerSetting{Enabled: wrappers.Bool(false)}
+	cases := []struct {
+		name                string
+		setting             *networking.ZoneAwareLoadBalancerSetting
+		isWaypoint          bool
+		enableSelfDiscovery bool
+		// reconnect builds the clusters for a second connection of the proxy, which has its own flag.
+		reconnect bool
+		// noFlag passes a nil flag, as for a proxy that was not created for a connection.
+		noFlag    bool
+		wantWarn  int
+		wantDebug int
+	}{
+		{name: "self-discovery off", setting: enabled, wantWarn: 1, wantDebug: 2},
+		{name: "self-discovery off, reconnect", setting: enabled, reconnect: true, wantWarn: 2, wantDebug: 4},
+		{name: "self-discovery off, no flag", setting: enabled, noFlag: true, wantWarn: 3},
+		{name: "self-discovery on", setting: enabled, enableSelfDiscovery: true},
+		{name: "waypoint", setting: enabled, isWaypoint: true},
+		{name: "routing disabled", setting: disabled},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			proxyID := t.Name()
+			connections := 1
+			if tt.reconnect {
+				connections = 2
+			}
+			for range connections {
+				var warned *atomic.Bool
+				if !tt.noFlag {
+					warned = new(atomic.Bool)
+				}
+				// A proxy gets many clusters, and each of them reaches the log line.
+				for _, name := range []string{"outbound|80||a.example.org", "outbound|80||b.example.org", "outbound|80||c.example.org"} {
+					c := &cluster.Cluster{Name: name, CommonLbConfig: &cluster.Cluster_CommonLbConfig{}}
+					ZoneAwareLBSettings{Setting: tt.setting}.ApplyToCluster(c, nil, nil, nil, tt.isWaypoint, proxyID, tt.enableSelfDiscovery, warned)
+				}
+				// Only the log sets the flag. A cluster that logs nothing must leave it for a later warning.
+				if warned != nil && warned.Load() != (tt.wantWarn > 0) {
+					t.Errorf("got flag %v, want %v", warned.Load(), tt.wantWarn > 0)
+				}
+			}
+			out, err := os.ReadFile(logFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gotWarn, gotDebug := 0, 0
+			for _, line := range strings.Split(string(out), "\n") {
+				if !strings.HasSuffix(line, "is not enabled on "+proxyID) {
+					continue
+				}
+				switch {
+				case strings.Contains(line, "\twarn\t"):
+					gotWarn++
+				case strings.Contains(line, "\tdebug\t"):
+					gotDebug++
+				}
+			}
+			if gotWarn != tt.wantWarn || gotDebug != tt.wantDebug {
+				t.Errorf("got %d warn and %d debug lines for the proxy, want %d and %d", gotWarn, gotDebug, tt.wantWarn, tt.wantDebug)
+			}
+		})
+	}
 }
 
 func buildEnvForClustersWithDistribute(t *testing.T, distribute []*networking.LocalityLoadBalancerSetting_Distribute) *model.Environment {
