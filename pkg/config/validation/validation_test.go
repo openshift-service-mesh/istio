@@ -287,6 +287,25 @@ func TestValidateK8sGateway(t *testing.T) {
 	}
 }
 
+func TestRejectInternalGatewayParentAnnotation(t *testing.T) {
+	_, err := ValidateGateway(config.Config{
+		Meta: config.Meta{
+			Name:      someName,
+			Namespace: someNamespace,
+			Annotations: map[string]string{
+				constants.InternalGatewayParent: "gateway-ns/gateway",
+			},
+		},
+		Spec: &networking.Gateway{
+			Servers: []*networking.Server{{
+				Hosts: []string{"example.com"},
+				Port:  &networking.Port{Name: "http", Number: 80, Protocol: "HTTP"},
+			}},
+		},
+	})
+	assert.Error(t, err)
+}
+
 func TestValidateServer(t *testing.T) {
 	tests := []struct {
 		name string
@@ -1160,6 +1179,93 @@ func TestValidateTlsOptions(t *testing.T) {
 			&networking.ServerTLSSettings{
 				Mode:            networking.ServerTLSSettings_MUTUAL,
 				CredentialNames: []string{"credential1", "credential2"},
+			},
+			"", "",
+		},
+		{
+			"min protocol version above max protocol version",
+			&networking.ServerTLSSettings{
+				Mode:               networking.ServerTLSSettings_SIMPLE,
+				CredentialName:     "sds-name",
+				MinProtocolVersion: networking.ServerTLSSettings_TLSV1_3,
+				MaxProtocolVersion: networking.ServerTLSSettings_TLSV1_2,
+			},
+			"minProtocolVersion TLSV1_3 must not be greater than maxProtocolVersion TLSV1_2", "",
+		},
+		{
+			"optional mutual min protocol version above max protocol version",
+			&networking.ServerTLSSettings{
+				Mode:               networking.ServerTLSSettings_OPTIONAL_MUTUAL,
+				CredentialName:     "sds-name",
+				MinProtocolVersion: networking.ServerTLSSettings_TLSV1_3,
+				MaxProtocolVersion: networking.ServerTLSSettings_TLSV1_2,
+			},
+			"minProtocolVersion TLSV1_3 must not be greater than maxProtocolVersion TLSV1_2", "",
+		},
+		{
+			"min protocol version equal to max protocol version",
+			&networking.ServerTLSSettings{
+				Mode:               networking.ServerTLSSettings_MUTUAL,
+				CredentialName:     "sds-name",
+				MinProtocolVersion: networking.ServerTLSSettings_TLSV1_2,
+				MaxProtocolVersion: networking.ServerTLSSettings_TLSV1_2,
+			},
+			"", "",
+		},
+		{
+			"only max protocol version set",
+			&networking.ServerTLSSettings{
+				Mode:               networking.ServerTLSSettings_SIMPLE,
+				CredentialName:     "sds-name",
+				MaxProtocolVersion: networking.ServerTLSSettings_TLSV1_2,
+			},
+			"", "",
+		},
+		{
+			"min above max is ignored in passthrough",
+			&networking.ServerTLSSettings{
+				Mode:               networking.ServerTLSSettings_PASSTHROUGH,
+				MinProtocolVersion: networking.ServerTLSSettings_TLSV1_3,
+				MaxProtocolVersion: networking.ServerTLSSettings_TLSV1_2,
+			},
+			"", "",
+		},
+		{
+			"max protocol version below TLSV1_2 without cipher suites",
+			&networking.ServerTLSSettings{
+				Mode:               networking.ServerTLSSettings_SIMPLE,
+				CredentialName:     "sds-name",
+				MaxProtocolVersion: networking.ServerTLSSettings_TLSV1_1,
+			},
+			"", "TLS version below TLSV1_2 require setting compatible ciphers",
+		},
+		{
+			"max protocol version below TLSV1_2 with min unset warns to lower min",
+			&networking.ServerTLSSettings{
+				Mode:               networking.ServerTLSSettings_SIMPLE,
+				CredentialName:     "sds-name",
+				MaxProtocolVersion: networking.ServerTLSSettings_TLSV1_1,
+				CipherSuites:       []string{"ECDHE-RSA-AES128-SHA"},
+			},
+			"", "maxProtocolVersion TLSV1_1 is below Envoy's default minimum of TLSV1_2; set minProtocolVersion to TLSV1_1 or lower as well",
+		},
+		{
+			"cipher suites with TLSV1_3 minimum",
+			&networking.ServerTLSSettings{
+				Mode:               networking.ServerTLSSettings_SIMPLE,
+				CredentialName:     "sds-name",
+				MinProtocolVersion: networking.ServerTLSSettings_TLSV1_3,
+				CipherSuites:       []string{"ECDHE-ECDSA-AES256-GCM-SHA384"},
+			},
+			"", "cipherSuites only apply to TLS 1.2 and below and are ignored when minProtocolVersion is TLSV1_3",
+		},
+		{
+			"cipher suites with TLSV1_2 minimum",
+			&networking.ServerTLSSettings{
+				Mode:               networking.ServerTLSSettings_SIMPLE,
+				CredentialName:     "sds-name",
+				MinProtocolVersion: networking.ServerTLSSettings_TLSV1_2,
+				CipherSuites:       []string{"ECDHE-ECDSA-AES256-GCM-SHA384"},
 			},
 			"", "",
 		},
@@ -3396,6 +3502,49 @@ func TestValidateDestinationRule(t *testing.T) {
 	}
 }
 
+func TestValidateDestinationRuleCompressionOnly(t *testing.T) {
+	type testCase struct {
+		name        string
+		compression *networking.ClientCompressionSettings
+		valid       bool
+	}
+	cases := []testCase{
+		{name: "empty traffic policy", valid: false},
+		{name: "empty compression", compression: &networking.ClientCompressionSettings{}, valid: true},
+	}
+	for _, enabled := range []*wrapperspb.BoolValue{nil, wrapperspb.Bool(false), wrapperspb.Bool(true)} {
+		name := "unset"
+		if enabled != nil {
+			name = "false"
+			if enabled.Value {
+				name = "true"
+			}
+		}
+		cases = append(cases, testCase{name: name, compression: &networking.ClientCompressionSettings{
+			Response: &networking.ClientCompressionSettings_Response{
+				Decompress: &networking.ClientCompressionSettings_Decompression{Enabled: enabled},
+			},
+		}, valid: true})
+	}
+	for _, scope := range []string{"destination", "subset"} {
+		for _, tt := range cases {
+			t.Run(scope+"/"+tt.name, func(t *testing.T) {
+				policy := &networking.TrafficPolicy{Compression: tt.compression}
+				dr := &networking.DestinationRule{Host: "reviews"}
+				if scope == "destination" {
+					dr.TrafficPolicy = policy
+				} else {
+					dr.Subsets = []*networking.Subset{{Name: "v1", TrafficPolicy: policy}}
+				}
+				_, err := ValidateDestinationRule(config.Config{Spec: dr})
+				if (err == nil) != tt.valid {
+					t.Fatalf("got error %v, want valid=%v", err, tt.valid)
+				}
+			})
+		}
+	}
+}
+
 func TestValidateTrafficPolicy(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -3840,6 +3989,94 @@ func TestValidateLoadBalancer(t *testing.T) {
 									{Name: "SameSite", Value: "Strict"},
 									{Name: "", Value: "some-value"}, // Empty name
 									{Name: "Secure", Value: "true"},
+								},
+							},
+						},
+					},
+				},
+			},
+			valid: false,
+		},
+
+		{
+			name: "valid load balancer with consistentHash httpHeaderName", in: &networking.LoadBalancerSettings{
+				LbPolicy: &networking.LoadBalancerSettings_ConsistentHash{
+					ConsistentHash: &networking.LoadBalancerSettings_ConsistentHashLB{
+						HashKey: &networking.LoadBalancerSettings_ConsistentHashLB_HttpHeaderName{
+							HttpHeaderName: "x-user",
+						},
+					},
+				},
+			},
+			valid: true,
+		},
+
+		{
+			name: "invalid load balancer with consistentHash load balancing, empty httpHeaderName", in: &networking.LoadBalancerSettings{
+				LbPolicy: &networking.LoadBalancerSettings_ConsistentHash{
+					ConsistentHash: &networking.LoadBalancerSettings_ConsistentHashLB{
+						HashKey: &networking.LoadBalancerSettings_ConsistentHashLB_HttpHeaderName{
+							HttpHeaderName: "",
+						},
+					},
+				},
+			},
+			valid: false,
+		},
+
+		{
+			name: "invalid load balancer with consistentHash load balancing, httpHeaderName with CRLF", in: &networking.LoadBalancerSettings{
+				LbPolicy: &networking.LoadBalancerSettings_ConsistentHash{
+					ConsistentHash: &networking.LoadBalancerSettings_ConsistentHashLB{
+						HashKey: &networking.LoadBalancerSettings_ConsistentHashLB_HttpHeaderName{
+							HttpHeaderName: "x-user\r\nx-injected: 1",
+						},
+					},
+				},
+			},
+			valid: false,
+		},
+
+		{
+			name: "invalid load balancer with consistentHash load balancing, empty httpQueryParameterName", in: &networking.LoadBalancerSettings{
+				LbPolicy: &networking.LoadBalancerSettings_ConsistentHash{
+					ConsistentHash: &networking.LoadBalancerSettings_ConsistentHashLB{
+						HashKey: &networking.LoadBalancerSettings_ConsistentHashLB_HttpQueryParameterName{
+							HttpQueryParameterName: "",
+						},
+					},
+				},
+			},
+			valid: false,
+		},
+
+		{
+			name: "invalid load balancer with consistentHash load balancing and cookie attribute value with CRLF", in: &networking.LoadBalancerSettings{
+				LbPolicy: &networking.LoadBalancerSettings_ConsistentHash{
+					ConsistentHash: &networking.LoadBalancerSettings_ConsistentHashLB{
+						HashKey: &networking.LoadBalancerSettings_ConsistentHashLB_HttpCookie{
+							HttpCookie: &networking.LoadBalancerSettings_ConsistentHashLB_HTTPCookie{
+								Name: "test-cookie",
+								Attributes: []*networking.LoadBalancerSettings_ConsistentHashLB_HTTPCookie_Attribute{
+									{Name: "SameSite", Value: "Strict\r\nSecure"},
+								},
+							},
+						},
+					},
+				},
+			},
+			valid: false,
+		},
+
+		{
+			name: "invalid load balancer with consistentHash load balancing and oversized cookie attribute name", in: &networking.LoadBalancerSettings{
+				LbPolicy: &networking.LoadBalancerSettings_ConsistentHash{
+					ConsistentHash: &networking.LoadBalancerSettings_ConsistentHashLB{
+						HashKey: &networking.LoadBalancerSettings_ConsistentHashLB_HttpCookie{
+							HttpCookie: &networking.LoadBalancerSettings_ConsistentHashLB_HTTPCookie{
+								Name: "test-cookie",
+								Attributes: []*networking.LoadBalancerSettings_ConsistentHashLB_HTTPCookie_Attribute{
+									{Name: strings.Repeat("a", 16385), Value: "Strict"},
 								},
 							},
 						},
@@ -8673,9 +8910,9 @@ func TestValidateTrafficExtension(t *testing.T) {
 			"",
 		},
 		{
-			"neither wasm nor lua set",
+			"no filter config set",
 			&extensions.TrafficExtension{},
-			"exactly one of wasm or lua must be set",
+			"exactly one of wasm, lua or dynamicModule must be set",
 			"",
 		},
 		{

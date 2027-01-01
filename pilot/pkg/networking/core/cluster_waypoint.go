@@ -39,7 +39,6 @@ import (
 	"istio.io/istio/pilot/pkg/util/protoconv"
 	"istio.io/istio/pilot/pkg/xds/endpoints"
 	v3 "istio.io/istio/pilot/pkg/xds/v3"
-	"istio.io/istio/pkg/config"
 	"istio.io/istio/pkg/config/host"
 	"istio.io/istio/pkg/config/protocol"
 	"istio.io/istio/pkg/log"
@@ -144,7 +143,7 @@ func (cb *ClusterBuilder) buildWaypointInboundVIPCluster(
 	subset string,
 	mesh *meshconfig.MeshConfig,
 	policy *networking.TrafficPolicy,
-	drConfig *config.Config,
+	destinationRule *model.ConsolidatedDestRule,
 ) *cluster.Cluster {
 	// TODO: is this enough? Probably since we validate no extra listeners are present in the conversion layer
 	terminate := isAmbientEastWestGateway(proxy)
@@ -163,7 +162,7 @@ func (cb *ClusterBuilder) buildWaypointInboundVIPCluster(
 				cb.req.Push,
 				clusterName,
 				model.TrafficDirectionInboundVIP, subset, svc.Hostname, port.Port,
-				svc, nil,
+				svc, destinationRule,
 			)
 			lbEndpoints = endpointBuilder.FromServiceEndpoints()
 		}
@@ -193,7 +192,7 @@ func (cb *ClusterBuilder) buildWaypointInboundVIPCluster(
 	connectionPool, outlierDetection, loadBalancer, tls, proxyProtocol, retryBudget := selectTrafficPolicyComponents(policy)
 	// Add applicable metadata to the cluster to identify which config is applied for tooling
 	if policy != nil {
-		util.AddConfigInfoMetadata(localCluster.cluster.Metadata, drConfig.Meta)
+		util.AddConfigInfoMetadata(localCluster.cluster.Metadata, destinationRule.GetRule().Meta)
 	}
 	if subset != "" {
 		util.AddSubsetToMetadata(localCluster.cluster.Metadata, subset)
@@ -207,8 +206,11 @@ func (cb *ClusterBuilder) buildWaypointInboundVIPCluster(
 		// or h2 upgrade
 		connectionPool.Http = nil
 		cb.applyConnectionPool(mesh, localCluster, connectionPool, retryBudget)
-		applyOutlierDetection(nil, localCluster.cluster, outlierDetection)
-		applyLoadBalancer(svc, localCluster.cluster, loadBalancer, &port, cb.locality, cb.proxyLabels, mesh, nil, cb.proxyType, cb.proxyID, false)
+		applyOutlierDetection(svc, localCluster.cluster, outlierDetection)
+		applyLoadBalancer(
+			svc, localCluster.cluster, loadBalancer, &port, cb.locality, cb.proxyLabels, mesh, nil,
+			cb.proxyType, cb.proxyID, false, cb.selfDiscoveryWarned,
+		)
 
 		// TODO: Decide if we want to support this
 		if localCluster.cluster.GetType() == cluster.Cluster_ORIGINAL_DST {
@@ -225,11 +227,14 @@ func (cb *ClusterBuilder) buildWaypointInboundVIPCluster(
 	// For these policies, we have the standard logic apply
 	cb.applyConnectionPool(mesh, localCluster, connectionPool, retryBudget)
 	cb.applyH2Upgrade(localCluster, &port, mesh, connectionPool)
-	applyOutlierDetection(nil, localCluster.cluster, outlierDetection)
+	applyOutlierDetection(svc, localCluster.cluster, outlierDetection)
 
 	// Unless the svc resolution type is DynamicDNS, we apply the LB settings
 	if svc.Resolution != model.DynamicDNS {
-		applyLoadBalancer(svc, localCluster.cluster, loadBalancer, &port, cb.locality, cb.proxyLabels, mesh, nil, cb.proxyType, cb.proxyID, false)
+		applyLoadBalancer(
+			svc, localCluster.cluster, loadBalancer, &port, cb.locality, cb.proxyLabels, mesh, nil,
+			cb.proxyType, cb.proxyID, false, cb.selfDiscoveryWarned,
+		)
 	}
 
 	// Setup EDS config after apply LoadBalancer, since it can impact the result
@@ -296,7 +301,7 @@ func (cb *ClusterBuilder) buildWaypointInboundVIPCluster(
 		applyHBONEConnectWaitPool(localCluster.cluster)
 	}
 
-	cb.maybeApplyBaggageMetadataDiscovery(localCluster.cluster)
+	cb.maybeApplyBaggageMetadataDiscovery(localCluster)
 	if disableBaggageDiscovery {
 		cb.maybeDisableBaggageDiscovery(localCluster.cluster)
 	}
@@ -364,22 +369,22 @@ func (cb *ClusterBuilder) buildWaypointInboundVIP(proxy *model.Proxy, svcs map[h
 				clusters = append(clusters, cb.buildWaypointInboundVIPCluster(proxy, svc, *port, "tcp", mesh, nil, nil))
 				continue
 			}
-			cfg := cb.sidecarScope.DestinationRule(model.TrafficDirectionInbound, proxy, svc.Hostname).GetRule()
-			dr := CastDestinationRule(cfg)
+			destinationRule := cb.sidecarScope.DestinationRule(model.TrafficDirectionInbound, proxy, svc.Hostname)
+			dr := CastDestinationRule(destinationRule.GetRule())
 			policy, _ := util.GetPortLevelTrafficPolicy(dr.GetTrafficPolicy(), port)
 			if port.Protocol.IsUnsupported() || port.Protocol.IsTCP() {
-				clusters = append(clusters, cb.buildWaypointInboundVIPCluster(proxy, svc, *port, "tcp", mesh, policy, cfg))
+				clusters = append(clusters, cb.buildWaypointInboundVIPCluster(proxy, svc, *port, "tcp", mesh, policy, destinationRule))
 			}
 			if port.Protocol.IsUnsupported() || port.Protocol.IsHTTP() {
-				clusters = append(clusters, cb.buildWaypointInboundVIPCluster(proxy, svc, *port, "http", mesh, policy, cfg))
+				clusters = append(clusters, cb.buildWaypointInboundVIPCluster(proxy, svc, *port, "http", mesh, policy, destinationRule))
 			}
 			for _, ss := range dr.GetSubsets() {
 				policy = util.MergeSubsetTrafficPolicy(dr.GetTrafficPolicy(), ss.GetTrafficPolicy(), port)
 				if port.Protocol.IsUnsupported() || port.Protocol.IsTCP() {
-					clusters = append(clusters, cb.buildWaypointInboundVIPCluster(proxy, svc, *port, "tcp/"+ss.Name, mesh, policy, cfg))
+					clusters = append(clusters, cb.buildWaypointInboundVIPCluster(proxy, svc, *port, "tcp/"+ss.Name, mesh, policy, destinationRule))
 				}
 				if port.Protocol.IsUnsupported() || port.Protocol.IsHTTP() {
-					clusters = append(clusters, cb.buildWaypointInboundVIPCluster(proxy, svc, *port, "http/"+ss.Name, mesh, policy, cfg))
+					clusters = append(clusters, cb.buildWaypointInboundVIPCluster(proxy, svc, *port, "http/"+ss.Name, mesh, policy, destinationRule))
 				}
 			}
 		}
@@ -471,6 +476,9 @@ func (cb *ClusterBuilder) buildOuterConnectOriginateCluster(proxy *model.Proxy, 
 	if cb.hboneConnectWait {
 		applyHBONEConnectWaitPool(c)
 	}
+	// The outer tunnel owns the TCP connection to the remote gateway, so mesh wide TCP keepalive applies here.
+	setKeepAliveSettings(c, cb.req.Push.Mesh.TcpKeepalive)
+
 	c.AltStatName = util.DelimitedStatsPrefix(DoubleHBONEOuterConnectOriginate)
 
 	return c
@@ -520,6 +528,10 @@ func (cb *ClusterBuilder) buildForwardInnerConnect() *cluster.Cluster {
 			},
 		},
 	}
+
+	// This cluster owns the TCP connection that carries the inner tunnel to the destination, so mesh wide
+	// TCP keepalive applies here as it does on the originate clusters.
+	setKeepAliveSettings(c, cb.req.Push.Mesh.TcpKeepalive)
 
 	c.AltStatName = util.DelimitedStatsPrefix(ForwardInnerConnect)
 
@@ -579,6 +591,10 @@ func (cb *ClusterBuilder) buildConnectOriginate(
 	if cb.hboneConnectWait {
 		applyHBONEConnectWaitPool(c)
 	}
+	// DestinationRule connection pool settings only reach the service clusters in front of this one, whose
+	// upstream is an internal listener. This cluster owns the TCP connection, so apply mesh wide TCP keepalive.
+	setKeepAliveSettings(c, cb.req.Push.Mesh.TcpKeepalive)
+
 	c.AltStatName = util.DelimitedStatsPrefix(name)
 
 	return c

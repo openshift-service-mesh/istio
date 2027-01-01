@@ -1,3 +1,4 @@
+{{- if include "istiod.renderShared" . }}
 {{- if or (eq .Values.global.resourceScope "all") (eq .Values.global.resourceScope "namespace") }}
 {{- if not .Values.global.omitSidecarInjectorConfigMap }}
 apiVersion: v1
@@ -16,7 +17,7 @@ data:
 {{/* Scope the values to just top level fields used in the template, to reduce the size. */}}
   values: |-
 {{ $vals := pick .Values "global" "sidecarInjectorWebhook" "revision" -}}
-{{ $pilotVals := pick .Values "cni" "env" -}}
+{{ $pilotVals := pick .Values "cni" "env" "crlConfigMapName" -}}
 {{ $vals = set $vals "pilot" $pilotVals -}}
 {{ $gatewayVals := pick .Values.gateways "securityContext" "seccompProfile" -}}
 {{ $vals = set $vals "gateways" $gatewayVals -}}
@@ -88,5 +89,6 @@ data:
 {{ toYaml . | trim | indent 6 }}
 {{- end }}
 
+{{- end }}
 {{- end }}
 {{- end }}

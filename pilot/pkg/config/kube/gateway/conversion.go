@@ -1262,7 +1262,7 @@ func buildDestination(ctx RouteContext, to k8s.BackendRef, ns string,
 			return nil, nil, &ConfigError{Reason: InvalidDestination, Message: "namespace may not be set with Hostname type"}
 		}
 		hostname = string(to.Name)
-		if ctx.LookupHostname(hostname, namespace) == nil {
+		if ctx.LookupVisibleHostname(hostname, namespace) == nil {
 			invalidBackendErr = &ConfigError{Reason: InvalidDestinationNotFound, Message: fmt.Sprintf("backend(%s) not found", hostname)}
 		}
 	case config.GroupVersionKind{Group: features.MCSAPIGroup, Kind: "ServiceImport"}:
@@ -1748,7 +1748,7 @@ func createGRPCURIMatch(match k8s.GRPCRouteMatch) (*istio.StringMatch, *ConfigEr
 	if m.Type != nil {
 		tp = *m.Type
 	}
-	if m.Method == nil && m.Service == nil {
+	if ptr.OrEmpty(m.Method) == "" && ptr.OrEmpty(m.Service) == "" {
 		// Should never happen, invalid per spec
 		return nil, &ConfigError{Reason: InvalidConfiguration, Message: "gRPC match must have method or service defined"}
 	}
@@ -1769,15 +1769,18 @@ func createGRPCURIMatch(match k8s.GRPCRouteMatch) (*istio.StringMatch, *ConfigEr
 			MatchType: &istio.StringMatch_Exact{Exact: "/" + *m.Service + "/" + *m.Method},
 		}, nil
 	case k8s.GRPCMethodMatchRegularExpression:
-		var re string
-		switch {
-		case m.Method == nil:
-			re = "/" + *m.Service + "/.+"
-		case m.Service == nil:
-			re = "/[^/]+/" + *m.Method
-		default:
-			re = "/" + *m.Service + "/" + *m.Method
+		service, method := ptr.OrEmpty(m.Service), ptr.OrEmpty(m.Method)
+		// Keep alternatives local to each component of /<service>/<method>.
+		component := func(pattern, fallback string) string {
+			if pattern == "" {
+				return fallback
+			}
+			if strings.Contains(pattern, "|") {
+				return "(?:" + pattern + ")"
+			}
+			return pattern
 		}
+		re := "/" + component(service, "[^/]+") + "/" + component(method, ".+")
 		if err := validateRegexMatch(re, "method"); err != nil {
 			return nil, err
 		}
@@ -1842,6 +1845,17 @@ type parentInfo struct {
 	SectionName k8s.SectionName
 	Port        k8s.PortNumber
 	Protocol    k8s.ProtocolType
+}
+
+// Equals reports whether two parentInfo values are equivalent.
+func (p parentInfo) Equals(other parentInfo) bool {
+	return p.InternalName == other.InternalName &&
+		p.OriginalHostname == other.OriginalHostname &&
+		p.SectionName == other.SectionName &&
+		p.Port == other.Port &&
+		p.Protocol == other.Protocol &&
+		slices.Equal(p.Hostnames, other.Hostnames) &&
+		slices.EqualFunc(p.AllowedKinds, other.AllowedKinds, gatewaycommon.RouteGroupKindEqual)
 }
 
 // routeParentReference holds information about a route's parent reference
@@ -2257,6 +2271,16 @@ func buildListener(
 		ok = false
 	}
 	hostnames := buildHostnameMatch(ctx, obj.GetNamespace(), namespaces, l)
+	// A bad TLS config already reports Programmed above and is the more specific error, so only
+	// claim the condition when nothing else has.
+	if cond := listenerConditions[string(k8s.ListenerConditionProgrammed)]; cond.Error == nil &&
+		gatewaycommon.MissingNamespaceSelector(l.AllowedRoutes) {
+		// The listener matches no namespace, so point at the missing selector rather than leaving
+		// the attached routes to explain it. The "~/" server is still generated so status works.
+		cond.Error = &gatewaycommon.ListenerStatusConfigError{
+			Reason: string(k8s.ListenerReasonInvalid), Message: gatewaycommon.MissingNamespaceSelectorMessage,
+		}
+	}
 	if portErr != nil {
 		listenerConditions[string(k8s.ListenerConditionAccepted)].Error = &gatewaycommon.ListenerStatusConfigError{
 			Reason: string(k8s.ListenerReasonUnsupportedProtocol), Message: portErr.Error(),
@@ -2764,8 +2788,9 @@ func namespacesFromSelector(ctx krt.HandlerContext, localNamespace string, names
 	}
 
 	if lr.Namespaces.Selector == nil {
-		// Should never happen, invalid config
-		return []string{"*"}
+		// Invalid config: the Gateway API mandates a selector when From is "Selector". Match no
+		// namespace at all, rather than exposing the listener to every namespace in the cluster.
+		return nil
 	}
 
 	// gateway-api has selectors, but Istio Gateway just has a list of names. We will run the selector

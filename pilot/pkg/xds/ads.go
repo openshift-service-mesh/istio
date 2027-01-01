@@ -221,7 +221,7 @@ func (s *DiscoveryServer) Stream(stream DiscoveryStream) error {
 
 	ids, authCluster, err := s.authenticate(ctx)
 	if err != nil {
-		return status.Error(codes.Unauthenticated, err.Error())
+		return authenticationFailure(err)
 	}
 	if ids != nil {
 		log.Debugf("Authenticated XDS: %v with identity %v", peerAddr, ids)
@@ -250,13 +250,11 @@ func (s *DiscoveryServer) initConnection(node *core.Node, con *Connection, ident
 	if alias, exists := s.ClusterAliases[proxy.Metadata.ClusterID]; exists {
 		proxy.Metadata.ClusterID = alias
 	}
-	// To ensure push context is monotonically increasing, setup LastPushContext before we addCon. This
-	// way only new push contexts will be registered for this proxy.
-	proxy.LastPushContext = s.globalPushContext()
 	// First request so initialize connection id and start tracking it.
 	con.SetID(connectionID(proxy.ID))
 	con.node = node
 	con.proxy = proxy
+	con.proxy.AuthenticatedClusterID = con.authClusterID
 	if proxy.IsZTunnel() && !features.EnableAmbient {
 		return fmt.Errorf("ztunnel requires PILOT_ENABLE_AMBIENT=true")
 	}
@@ -271,7 +269,7 @@ func (s *DiscoveryServer) initConnection(node *core.Node, con *Connection, ident
 	// a better choice, it introduces a race condition; If we complete initialization of a new push
 	// context between initializeProxy and addCon, we would not get any pushes triggered for the new
 	// push context, leading the proxy to have a stale state until the next push.
-	s.addCon(con)
+	s.registerConnection(con)
 	// Register that initialization is complete. This triggers to calls that it is safe to access the
 	// proxy
 	defer con.MarkInitialized()
@@ -282,6 +280,18 @@ func (s *DiscoveryServer) initConnection(node *core.Node, con *Connection, ident
 		return err
 	}
 	return nil
+}
+
+// registerConnection sets LastPushContext and starts tracking the connection. Both run under pushMu so a full
+// push can't publish a new context and snapshot the clients in between. Otherwise the proxy would start on the
+// old context and miss that push, and later endpoint-only pushes (which skip computeProxyState) would build from
+// its old SidecarScope with a fresh Start, poisoning the cache. authorize runs before this, outside the lock.
+func (s *DiscoveryServer) registerConnection(con *Connection) {
+	s.pushMu.Lock()
+	defer s.pushMu.Unlock()
+	// Set before addCon so only newer push contexts are delivered to this proxy.
+	con.proxy.LastPushContext = s.globalPushContext()
+	s.addCon(con)
 }
 
 func (s *DiscoveryServer) closeConnection(con *Connection) {
@@ -312,6 +322,7 @@ func (s *DiscoveryServer) initProxyMetadata(node *core.Node) (*model.Proxy, erro
 	// Update the config namespace associated with this proxy
 	proxy.ConfigNamespace = model.GetProxyConfigNamespace(proxy)
 	proxy.XdsNode = node
+	proxy.SelfDiscoveryWarned = new(atomic.Bool)
 	disableHBONEConnectWaitIfUnsupported(proxy, node)
 	return proxy, nil
 }
@@ -439,8 +450,30 @@ func (s *DiscoveryServer) computeProxyState(proxy *model.Proxy, request *model.P
 		for conf := range request.ConfigsUpdated {
 			switch conf.Kind {
 			// we intentionally skip kind.Endpoints here, as endpoints do not trigger sidecar scope computation.
-			case kind.ServiceEntry, kind.DestinationRule, kind.VirtualService, kind.PeerAuthentication, kind.Sidecar:
+			case kind.ServiceEntry, kind.PeerAuthentication:
 				shouldResetSidecarScope = true
+			case kind.DestinationRule, kind.VirtualService:
+				if features.FilterWaypointConfig && proxy.Type == model.Waypoint && !proxy.IsAmbientEastWestGateway() {
+					// A waypoint scope only holds its own services, so skip rebuilding it for other services' rules.
+					shouldResetSidecarScope = shouldResetSidecarScope || waypointMayUseRule(push, proxy, conf)
+				} else {
+					shouldResetSidecarScope = true
+				}
+			case kind.Sidecar:
+				// Reset if the Sidecar may now apply to the proxy, or if the proxy's current scope was built
+				// from it. Checking the scope rather than earlier push contexts handles a root default Sidecar
+				// whose removal was already picked up by an unrelated push that did not reset the scope.
+				// Resetting when the previous scope was built from it refreshes PrevSidecarScope, so former
+				// consumers are not pushed again on later edits.
+				if !features.ScopeSidecarUpdates {
+					shouldResetSidecarScope = true
+				} else if proxy.Type == model.SidecarProxy &&
+					(conf.Namespace == proxy.ConfigNamespace ||
+						push.IsRootDefaultSidecar(conf) ||
+						proxy.SidecarScope.DependsOnConfig(conf, push.Mesh.GetRootNamespace()) ||
+						(proxy.PrevSidecarScope != nil && proxy.PrevSidecarScope.DependsOnConfig(conf, push.Mesh.GetRootNamespace()))) {
+					shouldResetSidecarScope = true
+				}
 			case kind.EnvoyFilter, kind.RequestAuthentication, kind.TrafficExtension:
 				// A waypoint scope holds the services these reference.
 				if proxy.Type == model.Waypoint {
@@ -477,6 +510,16 @@ func (s *DiscoveryServer) computeProxyState(proxy *model.Proxy, request *model.P
 	if request != nil {
 		proxy.LastPushTime = request.Start
 	}
+}
+
+// waypointMayUseRule reports whether a DestinationRule or VirtualService change can affect a waypoint's scope.
+// A rule the push does not hold, such as a deleted one, is assumed to.
+func waypointMayUseRule(push *model.PushContext, proxy *model.Proxy, conf model.ConfigKey) bool {
+	if proxy.SidecarScope.DependsOnConfig(conf, push.Mesh.GetRootNamespace()) {
+		return true
+	}
+	hosts, found := push.RuleHosts(conf.Kind, conf.Name, conf.Namespace)
+	return !found || len(hosts) == 0 || proxy.SidecarScope.MayUseHosts(hosts)
 }
 
 // handleWorkloadHealthcheck processes HealthInformation type Url.
@@ -580,41 +623,53 @@ func (s *DiscoveryServer) ProxyUpdate(clusterID cluster.ID, ip string) {
 		}
 	}
 
+	// Read the context and stamp Start under pushMu so this forced push can't carry a context older than one
+	// already delivered to the proxy; it would otherwise regress the proxy's SidecarScope.
+	s.pushMu.Lock()
 	s.pushQueue.Enqueue(connection, &model.PushRequest{
 		Push:   s.globalPushContext(),
 		Start:  time.Now(),
 		Reason: model.NewReasonStats(model.ProxyUpdate),
 		Forced: true,
 	})
+	s.pushMu.Unlock()
 }
 
 // AdsPushAll will send updates to all nodes.
 // Mainly used in Debug interface.
 func AdsPushAll(s *DiscoveryServer) {
 	s.AdsPushAll(&model.PushRequest{
-		Push:   s.globalPushContext(),
 		Reason: model.NewReasonStats(model.DebugTrigger),
 		Forced: true,
 	})
 }
 
-// AdsPushAll will send updates to all nodes.
+// AdsPushAll will send updates to all nodes using the current global push context. Any req.Push is overwritten:
+// the context is read under pushMu so it is consistent with Start and the queue order.
 func (s *DiscoveryServer) AdsPushAll(req *model.PushRequest) {
+	s.pushMu.Lock()
+	req.Push = s.globalPushContext()
+	s.startPushLocked(req)
+	s.pushMu.Unlock()
+
+	s.recordPush(req)
+}
+
+// recordPush logs and records metrics for a push. It is kept outside pushMu to keep the critical section short.
+func (s *DiscoveryServer) recordPush(req *model.PushRequest) {
 	totalService := req.Push.GetTotalServiceCount()
 	log.Infof("XDS: Pushing Services:%d ConnectedEndpoints:%d Version:%s",
 		totalService, s.adsClientCount(), req.Push.PushVersion)
 	monServices.Record(float64(totalService))
+}
 
+// startPushLocked stamps req.Start and enqueues the request for all connections.
+// The caller must hold pushMu so req.Push, the cache clear, and req.Start are consistent.
+func (s *DiscoveryServer) startPushLocked(req *model.PushRequest) {
 	// Make sure the ConfigsUpdated map exists
 	if req.ConfigsUpdated == nil {
 		req.ConfigsUpdated = make(sets.Set[model.ConfigKey])
 	}
-
-	s.StartPush(req)
-}
-
-// Send a signal to all connections, with a push event.
-func (s *DiscoveryServer) StartPush(req *model.PushRequest) {
 	// Push config changes, iterating over connected envoys.
 	if log.DebugEnabled() {
 		currentlyPending := s.pushQueue.Pending()

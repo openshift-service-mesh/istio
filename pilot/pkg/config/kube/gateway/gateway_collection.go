@@ -49,8 +49,24 @@ func (g Gateway) ResourceName() string {
 }
 
 func (g Gateway) Equals(other Gateway) bool {
+	// ParentInfo carries the listener's AllowedKinds, which is derived from
+	// listeners[].allowedRoutes.kinds and is not reflected in the generated Istio Gateway.
+	// It must be compared so that routes attached to the listener are recomputed when the
+	// allowed kinds change. See https://github.com/istio/istio/issues/63514.
 	return g.Config.Equals(other.Config) &&
-		g.Valid == other.Valid // TODO: ok to ignore parent/parentInfo?
+		g.Parent == other.Parent &&
+		g.Valid == other.Valid &&
+		g.ParentInfo.Equals(other.ParentInfo)
+}
+
+type BackendTLSSettings struct {
+	ParentGateway types.NamespacedName
+	BackendTLS    *gatewayv1.GatewayBackendTLS
+	Error         *ConfigError
+}
+
+func (b BackendTLSSettings) ResourceName() string {
+	return b.ParentGateway.String()
 }
 
 type ListenerSet struct {
@@ -66,9 +82,12 @@ func (g ListenerSet) ResourceName() string {
 }
 
 func (g ListenerSet) Equals(other ListenerSet) bool {
+	// See the comment on Gateway.Equals: ParentInfo holds the allowed route kinds.
 	return g.Config.Equals(other.Config) &&
+		g.Parent == other.Parent &&
 		g.GatewayParent == other.GatewayParent &&
-		g.Valid == other.Valid // TODO: ok to ignore parent/parentInfo?
+		g.Valid == other.Valid &&
+		g.ParentInfo.Equals(other.ParentInfo)
 }
 
 func ListenerSetCollection(
@@ -193,6 +212,7 @@ func ListenerSetCollection(
 				meta[constants.InternalGatewaySemantics] = constants.GatewaySemanticsGateway
 				meta[model.InternalGatewayServiceAnnotation] = strings.Join(gatewayServices, ",")
 				meta[constants.InternalParentNamespace] = parentGwObj.Namespace
+				meta[constants.InternalGatewayParent] = config.NamespacedName(parentGwObj).String()
 
 				// For unmanaged (manual deployment) parent Gateways, we have no idea what service accounts
 				// the gateway workloads will use, so we must not enforce service account restrictions.
@@ -279,6 +299,7 @@ func GatewayCollection(
 ) (
 	krt.StatusCollection[*gatewayv1.Gateway, gatewayv1.GatewayStatus],
 	krt.Collection[Gateway],
+	krt.Collection[BackendTLSSettings],
 ) {
 	listenerIndex := krt.NewIndex(listenerSets, "gatewayParent", func(o ListenerSet) []types.NamespacedName {
 		return []types.NamespacedName{o.GatewayParent}
@@ -436,7 +457,20 @@ func GatewayCollection(
 		return status, result
 	}, opts.WithName("KubernetesGateway")...)
 
-	return statusCol, gw
+	// Create a collection for Gateway Backend TLS configuration, which is not preserved in the Gateway collection.
+	gatewayBackendTLS := krt.NewCollection(gateways, func(ctx krt.HandlerContext, obj *gatewayv1.Gateway) *BackendTLSSettings {
+		if obj.Spec.TLS == nil || obj.Spec.TLS.Backend == nil || obj.Spec.TLS.Backend.ClientCertificateRef == nil {
+			return nil
+		}
+		backendTLSErr := validateBackendClientCertificateRef(ctx, obj, secrets, grants)
+		return &BackendTLSSettings{
+			ParentGateway: config.NamespacedName(obj),
+			BackendTLS:    obj.Spec.TLS.Backend,
+			Error:         backendTLSErr,
+		}
+	}, opts.WithName("GatewayBackendTLS")...)
+
+	return statusCol, gw, gatewayBackendTLS
 }
 
 // FinalGatewayStatusCollection finalizes a Gateway status. There is a circular logic between Gateways and Routes to determine

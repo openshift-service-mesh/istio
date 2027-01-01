@@ -433,6 +433,43 @@ var testGrid = []testCase{
 		},
 	},
 	{
+		name:           "virtualServiceConflictingMeshGatewayHostsWithDefaultExportTo",
+		inputFiles:     []string{"testdata/virtualservice_conflictingmeshgatewayhosts.yaml"},
+		meshConfigFile: "testdata/virtualservice_default_exportto.yaml",
+		analyzer:       &virtualservice.ConflictingMeshGatewayHostsAnalyzer{},
+		expected: []message{
+			{msg.ConflictingMeshGatewayVirtualServiceHosts, "VirtualService team3/ratings"},
+			{msg.ConflictingMeshGatewayVirtualServiceHosts, "VirtualService team4/ratings"},
+			{msg.ConflictingMeshGatewayVirtualServiceHosts, "VirtualService foo/productpage"},
+			{msg.ConflictingMeshGatewayVirtualServiceHosts, "VirtualService foo/bogus-productpage"},
+		},
+	},
+	{
+		name:           "virtualServiceConflictingMeshGatewayHostsWithDefaultExportToNamespaces",
+		inputFiles:     []string{"testdata/virtualservice_conflictingmeshgatewayhosts_namespaces.yaml"},
+		meshConfigFile: "testdata/virtualservice_default_exportto_namespaces.yaml",
+		analyzer:       &virtualservice.ConflictingMeshGatewayHostsAnalyzer{},
+		expected: []message{
+			{msg.ConflictingMeshGatewayVirtualServiceHosts, "VirtualService test1/inherited"},
+			{msg.ConflictingMeshGatewayVirtualServiceHosts, "VirtualService test1/local"},
+			{msg.ConflictingMeshGatewayVirtualServiceHosts, "VirtualService ns1/local"},
+		},
+	},
+	{
+		name:           "virtualServiceConflictingMeshGatewayHostsWithDefaultExportToNone",
+		inputFiles:     []string{"testdata/virtualservice_conflictingmeshgatewayhosts_with_exportto.yaml"},
+		meshConfigFile: "testdata/virtualservice_default_exportto_none.yaml",
+		analyzer:       &virtualservice.ConflictingMeshGatewayHostsAnalyzer{},
+		expected: []message{
+			{msg.ConflictingMeshGatewayVirtualServiceHosts, "VirtualService foo/productpage-c"},
+			{msg.ConflictingMeshGatewayVirtualServiceHosts, "VirtualService bar/productpage-c"},
+			{msg.ConflictingMeshGatewayVirtualServiceHosts, "VirtualService foo/productpage-d"},
+			{msg.ConflictingMeshGatewayVirtualServiceHosts, "VirtualService bar/productpage-d"},
+			{msg.ConflictingMeshGatewayVirtualServiceHosts, "VirtualService foo/shop"},
+			{msg.ConflictingMeshGatewayVirtualServiceHosts, "VirtualService bar/store"},
+		},
+	},
+	{
 		name:       "virtualServiceConflictingMeshGatewayHostsWithExportTo",
 		inputFiles: []string{"testdata/virtualservice_conflictingmeshgatewayhosts_with_exportto.yaml"},
 		analyzer:   &virtualservice.ConflictingMeshGatewayHostsAnalyzer{},
@@ -443,6 +480,8 @@ var testGrid = []testCase{
 			{msg.ConflictingMeshGatewayVirtualServiceHosts, "VirtualService bar/productpage-c"},
 			{msg.ConflictingMeshGatewayVirtualServiceHosts, "VirtualService foo/productpage-d"},
 			{msg.ConflictingMeshGatewayVirtualServiceHosts, "VirtualService bar/productpage-d"},
+			{msg.ConflictingMeshGatewayVirtualServiceHosts, "VirtualService foo/shop"},
+			{msg.ConflictingMeshGatewayVirtualServiceHosts, "VirtualService bar/store"},
 		},
 	},
 	{
@@ -809,6 +848,56 @@ var testGrid = []testCase{
 		},
 	},
 	{
+		name: "webhook default revision",
+		inputFiles: []string{
+			"testdata/webhook.yaml",
+		},
+		analyzer: &webhook.Analyzer{CheckDefaultRevision: true},
+		expected: []message{
+			{msg.InvalidWebhook, "MutatingWebhookConfiguration istio-sidecar-injector-missing-overlap"},
+			{msg.InvalidWebhook, "MutatingWebhookConfiguration istio-sidecar-injector-missing-overlap"},
+			{msg.InvalidWebhook, "MutatingWebhookConfiguration istio-sidecar-injector-overlap"},
+		},
+	},
+	{
+		name: "webhook no default revision",
+		inputFiles: []string{
+			"testdata/webhook-no-default-revision.yaml",
+		},
+		analyzer: &webhook.Analyzer{CheckDefaultRevision: true},
+		expected: []message{
+			{msg.NoDefaultRevision, ""},
+		},
+	},
+	{
+		name: "webhook default revision from validator",
+		inputFiles: []string{
+			"testdata/webhook-no-default-revision.yaml",
+			"testdata/webhook-default-validator.yaml",
+		},
+		analyzer: &webhook.Analyzer{CheckDefaultRevision: true},
+		expected: []message{},
+	},
+	{
+		name: "webhook default validator without revision",
+		inputFiles: []string{
+			"testdata/webhook-no-default-revision.yaml",
+			"testdata/webhook-default-validator-no-rev.yaml",
+		},
+		analyzer: &webhook.Analyzer{CheckDefaultRevision: true},
+		expected: []message{
+			{msg.NoDefaultRevision, ""},
+		},
+	},
+	{
+		name: "webhook default tag",
+		inputFiles: []string{
+			"testdata/webhook-default-tag.yaml",
+		},
+		analyzer: &webhook.Analyzer{CheckDefaultRevision: true},
+		expected: []message{},
+	},
+	{
 		name: "Route Rule no effect on Ingress",
 		inputFiles: []string{
 			"testdata/virtualservice_route_rule_no_effects_ingress.yaml",
@@ -910,6 +999,7 @@ var testGrid = []testCase{
 		analyzer:   &envoyfilter.RouteCacheAnalyzer{},
 		expected: []message{
 			{msg.EnvoyFilterMayClearRouteCache, "EnvoyFilter testing/lua-before-router"},
+			{msg.EnvoyFilterMayClearRouteCache, "EnvoyFilter testing/inbound-lua"},
 		},
 	},
 	{

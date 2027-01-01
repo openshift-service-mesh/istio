@@ -359,9 +359,13 @@ func (sa *IstiodAnalyzer) AddRunningKubeSourceWithRevision(c kubelib.Client, rev
 	namespaceFieldSelector := ignoredNamespacesSelectorForField("metadata.name")
 	generalSelectors := ignoredNamespacesSelectorForField("metadata.namespace")
 
+	// Webhooks are read for every revision, so the webhook analyzer can find the default revision or tag even when
+	// another revision is analyzed.
+	revisionless := kuberesource.DefaultExcludedSchemas().Union(kuberesource.WebhookSchemas())
+
 	// TODO: are either of these string constants intended to vary?
 	// We gets Istio CRD resources with a specific revision.
-	krs := sa.kubeResources.Remove(kuberesource.DefaultExcludedSchemas().All()...)
+	krs := sa.kubeResources.Remove(revisionless.All()...)
 	if remote {
 		krs = krs.Remove(kuberesource.DefaultRemoteClusterExcludedSchemas().All()...)
 	}
@@ -379,7 +383,7 @@ func (sa *IstiodAnalyzer) AddRunningKubeSourceWithRevision(c kubelib.Client, rev
 	sa.stores = append(sa.stores, store)
 
 	// We gets service discovery resources without a specific revision.
-	krs = sa.kubeResources.Intersect(kuberesource.DefaultExcludedSchemas())
+	krs = sa.kubeResources.Intersect(revisionless)
 	if remote {
 		krs = krs.Remove(kuberesource.DefaultRemoteClusterExcludedSchemas().All()...)
 	}
@@ -417,7 +421,7 @@ func (sa *IstiodAnalyzer) AddRunningKubeSourceWithRevision(c kubelib.Client, rev
 	sa.clientsToRun = append(sa.clientsToRun, c)
 
 	// Since we're using a running k8s source, try to get meshconfig and meshnetworks from the configmap.
-	if err := sa.addRunningKubeIstioConfigMapSource(c); err != nil {
+	if err := sa.addRunningKubeIstioConfigMapSource(c, revision); err != nil {
 		_, err := c.Kube().CoreV1().Namespaces().Get(context.TODO(), sa.istioNamespace.String(), metav1.GetOptions{})
 		if kerrors.IsNotFound(err) {
 			// An AnalysisMessage already show up to warn the absence of istio-system namespace, so making it debug level.
@@ -501,10 +505,15 @@ func (sa *IstiodAnalyzer) Schemas() collection.Schemas {
 	return result.Build()
 }
 
-func (sa *IstiodAnalyzer) addRunningKubeIstioConfigMapSource(client kubelib.Client) error {
-	meshConfigMap, err := client.Kube().CoreV1().ConfigMaps(string(sa.istioNamespace)).Get(context.TODO(), meshConfigMapName, metav1.GetOptions{})
+func (sa *IstiodAnalyzer) addRunningKubeIstioConfigMapSource(client kubelib.Client, revision string) error {
+	name := meshConfigMapName
+	if revision != "" && revision != "default" {
+		name += "-" + revision
+	}
+
+	meshConfigMap, err := client.Kube().CoreV1().ConfigMaps(string(sa.istioNamespace)).Get(context.TODO(), name, metav1.GetOptions{})
 	if err != nil {
-		return fmt.Errorf("could not read configmap %q from namespace %q: %v", meshConfigMapName, sa.istioNamespace, err)
+		return fmt.Errorf("could not read configmap %q from namespace %q: %v", name, sa.istioNamespace, err)
 	}
 
 	configYaml, ok := meshConfigMap.Data[meshConfigMapKey]

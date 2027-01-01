@@ -198,6 +198,10 @@ func validateMetadata(f ValidateFunc) ValidateFunc {
 				return nil, fmt.Errorf("%q annotation found, this may not be set by users", a)
 			}
 		}
+		if _, f := config.Annotations[constants.InternalGatewayParent]; f {
+			// This maps generated config to a Gateway identity used for SDS authorization.
+			return nil, fmt.Errorf("%q annotation found, this may not be set by users", constants.InternalGatewayParent)
+		}
 		return f(config)
 	}
 }
@@ -536,15 +540,42 @@ func validateALPNProtocols(tls *networking.ServerTLSSettings) (v Validation) {
 	return v
 }
 
+func isLegacyTLSVersion(version networking.ServerTLSSettings_TLSProtocol) bool {
+	return version == networking.ServerTLSSettings_TLSV1_0 || version == networking.ServerTLSSettings_TLSV1_1
+}
+
+// isSimpleOrMutualTLS reports whether the proxy terminates TLS with the server's own TLS parameters.
+func isSimpleOrMutualTLS(mode networking.ServerTLSSettings_TLSmode) bool {
+	return mode == networking.ServerTLSSettings_SIMPLE || mode == networking.ServerTLSSettings_MUTUAL ||
+		mode == networking.ServerTLSSettings_OPTIONAL_MUTUAL
+}
+
 func validateTLSOptions(tls *networking.ServerTLSSettings) (v Validation) {
 	if tls == nil {
 		// no tls config at all is valid
 		return v
 	}
-	if tls.MinProtocolVersion == networking.ServerTLSSettings_TLSV1_0 || tls.MinProtocolVersion == networking.ServerTLSSettings_TLSV1_1 {
+	if isLegacyTLSVersion(tls.MinProtocolVersion) || isLegacyTLSVersion(tls.MaxProtocolVersion) {
 		if len(tls.CipherSuites) == 0 {
 			v = AppendWarningf(v, "TLS version below TLSV1_2 require setting compatible ciphers as by default they no longer include compatible ciphers.")
 		}
+	}
+	if isLegacyTLSVersion(tls.MaxProtocolVersion) && tls.MinProtocolVersion == networking.ServerTLSSettings_TLS_AUTO {
+		v = AppendWarningf(v, "maxProtocolVersion %v is below Envoy's default minimum of TLSV1_2; set minProtocolVersion to %v or lower as well",
+			tls.MaxProtocolVersion, tls.MaxProtocolVersion)
+	}
+
+	if isSimpleOrMutualTLS(tls.Mode) && tls.MinProtocolVersion != networking.ServerTLSSettings_TLS_AUTO &&
+		tls.MaxProtocolVersion != networking.ServerTLSSettings_TLS_AUTO && tls.MinProtocolVersion > tls.MaxProtocolVersion {
+		// The proxy accepts this configuration, but no TLS version can be negotiated, so every handshake fails.
+		v = AppendValidation(v, fmt.Errorf("minProtocolVersion %v must not be greater than maxProtocolVersion %v",
+			tls.MinProtocolVersion, tls.MaxProtocolVersion))
+	}
+
+	if tls.MinProtocolVersion == networking.ServerTLSSettings_TLSV1_3 && len(tls.CipherSuites) > 0 {
+		// cipherSuites only restrict TLS 1.2 and below. TLS 1.3 cipher suites are not configurable,
+		// so with a TLS 1.3 minimum the setting silently has no effect.
+		v = AppendWarningf(v, "cipherSuites only apply to TLS 1.2 and below and are ignored when minProtocolVersion is TLSV1_3")
 	}
 
 	invalidCiphers := sets.New[string]()
@@ -1076,7 +1107,7 @@ func validateTrafficPolicy(configNamespace string, policy *networking.TrafficPol
 	}
 	if policy.OutlierDetection == nil && policy.ConnectionPool == nil &&
 		policy.LoadBalancer == nil && policy.Tls == nil && policy.PortLevelSettings == nil && policy.Tunnel == nil && policy.ProxyProtocol == nil &&
-		policy.RetryBudget == nil {
+		policy.RetryBudget == nil && policy.Compression == nil {
 		return WrapError(fmt.Errorf("traffic policy must have at least one field"))
 	}
 
@@ -1231,6 +1262,24 @@ func validateConnectionPool(settings *networking.ConnectionPoolSettings) (errs e
 	return errs
 }
 
+// envoyCookieAttributeMaxLen is the length Envoy caps a cookie attribute name and value at in
+// RouteAction.HashPolicy.CookieAttribute.
+const envoyCookieAttributeMaxLen = 16384
+
+// validateHashKeyString enforces the constraints Envoy puts on the string fields of the
+// RouteAction.HashPolicy generated from a consistentHash load balancer. Its HTTP_HEADER_NAME and
+// HTTP_HEADER_VALUE well known regexes both forbid NUL, CR and LF, and cookie attributes are length
+// capped; Envoy rejects the whole RouteConfiguration when one of these is violated.
+func validateHashKeyString(where, value string, maxLen int) error {
+	if strings.ContainsAny(value, "\x00\r\n") {
+		return fmt.Errorf("%s %q must not contain NUL, CR or LF", where, value)
+	}
+	if maxLen > 0 && len(value) > maxLen {
+		return fmt.Errorf("%s is too long, max length allowed is %d", where, maxLen)
+	}
+	return nil
+}
+
 func validateLoadBalancer(settings *networking.LoadBalancerSettings, outlier *networking.OutlierDetection) (errs Validation) {
 	if settings == nil {
 		return errs
@@ -1239,6 +1288,20 @@ func validateLoadBalancer(settings *networking.LoadBalancerSettings, outlier *ne
 	// simple load balancing is always valid
 	consistentHash := settings.GetConsistentHash()
 	if consistentHash != nil {
+		// The hash key is a oneof, so an explicitly empty value still selects the field and has to be
+		// rejected here rather than inferred from the getter.
+		switch consistentHash.GetHashKey().(type) {
+		case *networking.LoadBalancerSettings_ConsistentHashLB_HttpHeaderName:
+			if name := consistentHash.GetHttpHeaderName(); name == "" {
+				errs = AppendValidation(errs, errors.New("httpHeaderName must not be empty"))
+			} else {
+				errs = AppendValidation(errs, validateHashKeyString("httpHeaderName", name, 0))
+			}
+		case *networking.LoadBalancerSettings_ConsistentHashLB_HttpQueryParameterName:
+			if consistentHash.GetHttpQueryParameterName() == "" {
+				errs = AppendValidation(errs, errors.New("httpQueryParameterName must not be empty"))
+			}
+		}
 		httpCookie := consistentHash.GetHttpCookie()
 		if httpCookie != nil && httpCookie.GetName() == "" {
 			errs = AppendValidation(errs, fmt.Errorf("name required for HttpCookie"))
@@ -1256,6 +1319,9 @@ func validateLoadBalancer(settings *networking.LoadBalancerSettings, outlier *ne
 				} else {
 					attributeNames.Insert(attr.GetName())
 				}
+				errs = AppendValidation(errs,
+					validateHashKeyString("cookie attribute name", attr.GetName(), envoyCookieAttributeMaxLen),
+					validateHashKeyString("cookie attribute value", attr.GetValue(), envoyCookieAttributeMaxLen))
 			}
 		}
 		if consistentHash.MinimumRingSize != 0 { // nolint: staticcheck
@@ -1367,7 +1433,7 @@ func validatePortTrafficPolicies(configNamespace string, pls []*networking.Traff
 			errs = appendErrors(errs, fmt.Errorf("portTrafficPolicy must have valid port"))
 		}
 		if t.OutlierDetection == nil && t.ConnectionPool == nil &&
-			t.LoadBalancer == nil && t.Tls == nil && t.RetryBudget == nil {
+			t.LoadBalancer == nil && t.Tls == nil && t.RetryBudget == nil && t.Compression == nil {
 			errs = appendErrors(errs, fmt.Errorf("port traffic policy must have at least one field"))
 		} else {
 			errs = appendErrors(errs, validateOutlierDetection(t.OutlierDetection),
@@ -3612,10 +3678,10 @@ var ValidateTrafficExtension = RegisterValidateFunc("ValidateTrafficExtension",
 
 		wasm := spec.GetWasm()
 		lua := spec.GetLua()
+		dynamicModule := spec.GetDynamicModule()
 
-		// Validate exactly one of wasm or lua is set
-		if (wasm != nil && lua != nil) || (wasm == nil && lua == nil) {
-			errs = AppendValidation(errs, fmt.Errorf("exactly one of wasm or lua must be set"))
+		if spec.GetFilterConfig() == nil {
+			errs = AppendValidation(errs, fmt.Errorf("exactly one of wasm, lua or dynamicModule must be set"))
 		}
 
 		// Validate selector type
@@ -3638,6 +3704,15 @@ var ValidateTrafficExtension = RegisterValidateFunc("ValidateTrafficExtension",
 				validateWasmConfigImagePullSecret(wasm),
 				validateWasmConfigName(wasm),
 				validateWasmPluginVMConfig(wasm.VmConfig),
+			)
+		}
+
+		if dynamicModule != nil {
+			errs = AppendValidation(errs,
+				validateWasmPluginURL(dynamicModule.Url),
+				validateWasmConfigSHA(&extensions.WasmConfig{Sha256: dynamicModule.Sha256}),
+				validateWasmConfigImagePullSecret(&extensions.WasmConfig{ImagePullSecret: dynamicModule.ImagePullSecret}),
+				validateWasmConfigName(&extensions.WasmConfig{PluginName: dynamicModule.PluginName}),
 			)
 		}
 

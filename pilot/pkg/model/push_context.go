@@ -25,6 +25,8 @@ import (
 	"time"
 
 	"go.uber.org/atomic"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/anypb"
 	"k8s.io/apimachinery/pkg/types"
 
 	extensions "istio.io/api/extensions/v1alpha1"
@@ -114,6 +116,9 @@ type virtualServiceIndex struct {
 	referencedDestinations map[string]sets.String
 	// Wildcard keys of referencedDestinations, which match more than their own name.
 	referencedWildcards []string
+
+	// hosts holds the hosts of every virtual service.
+	hosts map[types.NamespacedName][]host.Name
 }
 
 func newVirtualServiceIndex() virtualServiceIndex {
@@ -138,6 +143,8 @@ type destinationRuleIndex struct {
 	rootNamespaceLocal  *consolidatedDestRules
 	// passthroughHosts are the hosts of dest rules whose traffic policy, or a subset's, uses a PASSTHROUGH load balancer.
 	passthroughHosts []host.Name
+	// hosts holds the resolved host of every dest rule.
+	hosts map[types.NamespacedName]host.Name
 }
 
 func newDestinationRuleIndex() destinationRuleIndex {
@@ -225,6 +232,8 @@ type PushContext struct {
 	// virtualServiceIndex is the index of virtual services by various fields.
 	virtualServiceIndex virtualServiceIndex
 
+	waypointIdx waypointIndex
+
 	// destinationRuleIndex is the index of destination rules by various fields.
 	destinationRuleIndex destinationRuleIndex
 
@@ -236,6 +245,9 @@ type PushContext struct {
 
 	// sidecarIndex stores sidecar resources
 	sidecarIndex sidecarIndex
+
+	// dynamicDNSTargetPortConfigs caches the per route config of a targetPort (int to *anypb.Any).
+	dynamicDNSTargetPortConfigs sync.Map
 
 	// envoy filters for each namespace including global config namespace
 	envoyFiltersByNamespace map[string][]*EnvoyFilterWrapper
@@ -412,6 +424,9 @@ type PushRequest struct {
 
 	// Forced defines that configs should be generated and pushed regardless if they have changed or not.
 	Forced bool
+
+	// envoyFilterImpacts holds the union of old and new xDS impacts for EnvoyFilters updated in this push.
+	envoyFilterImpacts map[ConfigKey]envoyFilterTypeImpacts
 }
 
 type ResourceDelta = xds.ResourceDelta
@@ -551,6 +566,8 @@ func (pr *PushRequest) Merge(other *PushRequest) *PushRequest {
 		pr.WaypointsUpdated.Merge(other.WaypointsUpdated)
 	}
 
+	pr.envoyFilterImpacts = mergeEnvoyFilterImpacts(pr.envoyFilterImpacts, other.envoyFilterImpacts)
+
 	return pr
 }
 
@@ -605,7 +622,19 @@ func (pr *PushRequest) CopyMerge(other *PushRequest) *PushRequest {
 		merged.WaypointsUpdated.Merge(other.WaypointsUpdated)
 	}
 
+	merged.envoyFilterImpacts = mergeEnvoyFilterImpacts(pr.envoyFilterImpacts, other.envoyFilterImpacts)
+
 	return merged
+}
+
+// EnvoyFilterImpact returns the xDS impact of config on proxy for this push request.
+func (pr *PushRequest) EnvoyFilterImpact(config ConfigKey, proxy *Proxy) EnvoyFilterImpact {
+	if impacts, ok := pr.envoyFilterImpacts[config]; ok {
+		return impacts.forProxyType(proxy.Type)
+	}
+	// Impacts are recorded in updateContext; without them we cannot know the previous
+	// version of the filter, so push everything rather than guess from the current state.
+	return EnvoyFilterImpactAll
 }
 
 func (pr *PushRequest) IsRequest() bool {
@@ -628,6 +657,15 @@ func (pr *PushRequest) PushReason() string {
 type ProxyPushStatus struct {
 	Proxy   string `json:"proxy,omitempty"`
 	Message string `json:"message,omitempty"`
+}
+
+// DynamicDNSTargetPortConfig returns the per route config of port, building it at most once per push.
+func (ps *PushContext) DynamicDNSTargetPortConfig(port int, build func(int) *anypb.Any) *anypb.Any {
+	if cached, ok := ps.dynamicDNSTargetPortConfigs.Load(port); ok {
+		return cached.(*anypb.Any)
+	}
+	cached, _ := ps.dynamicDNSTargetPortConfigs.LoadOrStore(port, build(port))
+	return cached.(*anypb.Any)
 }
 
 // AddMetric will add an case to the metric.
@@ -1093,6 +1131,21 @@ func (ps *PushContext) servicesExportedToNamespace(ns string) []*Service {
 	return out
 }
 
+// RuleHosts returns the resolved hosts of a DestinationRule or VirtualService as of this push. It reports false for
+// a rule this push does not hold, such as a deleted one.
+func (ps *PushContext) RuleHosts(k kind.Kind, name, namespace string) ([]host.Name, bool) {
+	key := types.NamespacedName{Name: name, Namespace: namespace}
+	switch k {
+	case kind.DestinationRule:
+		h, f := ps.destinationRuleIndex.hosts[key]
+		return []host.Name{h}, f
+	case kind.VirtualService:
+		h, f := ps.virtualServiceIndex.hosts[key]
+		return h, f
+	}
+	return nil, false
+}
+
 // ServicesExportedToNamespace returns all services visible to the given namespace. Unlike
 // SidecarScope.Services, services that share a hostname (for example a ServiceEntry with
 // multiple addresses) are not merged.
@@ -1199,7 +1252,7 @@ func (ps *PushContext) getSidecarScope(proxy *Proxy, workloadLabels labels.Insta
 	sidecar := ps.doGetSidecarScope(proxy, workloadLabels)
 	// we need to make sure sidecar scope is initialized before returning
 	if sidecar != nil && features.EnableLazySidecarEvaluation {
-		sidecar.initFunc()
+		sidecar.initialize(ps)
 	}
 
 	return sidecar
@@ -1280,7 +1333,7 @@ func (ps *PushContext) gatewayScope(proxy *Proxy) *SidecarScope {
 	base, found := scopes[baseKey]
 	if !found {
 		if baseKey.Waypoint != "" {
-			base = waypointScopeForServices(ps, proxy.ConfigNamespace, attached)
+			base = waypointScopeForServices(ps, proxy.ConfigNamespace, attached, true)
 		} else if proxy.Type == Waypoint {
 			base = DefaultSidecarScopeForWaypoint(ps, proxy.ConfigNamespace)
 		} else {
@@ -1329,13 +1382,7 @@ func (ps *PushContext) waypointScopeServices(proxy *Proxy) (string, []*Service) 
 	wantedNamespaced, hosts := ps.extraServicesForProxy(proxy, ps.EnvoyFilters(proxy), attached)
 	wanted.Merge(hosts)
 
-	var out []*Service
-	for _, s := range ps.servicesExportedToNamespace(proxy.ConfigNamespace) {
-		if wanted.Contains(s.Hostname.String()) ||
-			wantedNamespaced.Contains(NamespacedHostname{Hostname: s.Hostname, Namespace: s.Attributes.Namespace}) {
-			out = append(out, s)
-		}
-	}
+	out := ps.servicesExportedToNamespaceByHostname(proxy.ConfigNamespace, wanted, wantedNamespaced)
 	return waypointScopeID(out), out
 }
 
@@ -1519,6 +1566,7 @@ func (ps *PushContext) updateContext(
 		trafficExtensionsChanged, proxyConfigsChanged bool
 
 	changedEnvoyFilters := sets.New[types.NamespacedName]()
+	changedSidecars := sets.New[types.NamespacedName]()
 
 	// We do not need to watch Ingress or Gateway API changes. Both of these have their own controllers which will send
 	// events for Istio types (Gateway and VirtualService).
@@ -1534,6 +1582,7 @@ func (ps *PushContext) updateContext(
 			gatewayChanged = true
 		case kind.Sidecar:
 			sidecarsChanged = true
+			changedSidecars.Insert(types.NamespacedName{Namespace: conf.Namespace, Name: conf.Name})
 		case kind.TrafficExtension:
 			trafficExtensionsChanged = true
 		case kind.EnvoyFilter:
@@ -1618,7 +1667,8 @@ func (ps *PushContext) updateContext(
 	}
 
 	if envoyFiltersChanged {
-		ps.initEnvoyFilters(env, changedEnvoyFilters, oldPushContext.envoyFiltersByNamespace)
+		impacts := ps.initEnvoyFilters(env, changedEnvoyFilters, oldPushContext.envoyFiltersByNamespace)
+		pushReq.envoyFilterImpacts = mergeEnvoyFilterImpacts(pushReq.envoyFilterImpacts, impacts)
 	} else {
 		ps.envoyFiltersByNamespace = oldPushContext.envoyFiltersByNamespace
 	}
@@ -1633,8 +1683,11 @@ func (ps *PushContext) updateContext(
 
 	// Must be initialized in the end
 	// Sidecars need to be updated if services, virtual services, destination rules, envoy filters, or the sidecar configs change
-	if servicesChanged || virtualServicesChanged || destinationRulesChanged || authnChanged || sidecarsChanged || envoyFiltersChanged {
+	if servicesChanged || virtualServicesChanged || destinationRulesChanged || authnChanged || envoyFiltersChanged ||
+		(sidecarsChanged && !features.ScopeSidecarUpdates) {
 		ps.initSidecarScopes(env)
+	} else if sidecarsChanged {
+		ps.updateSidecarScopes(env, oldPushContext, changedSidecars)
 	} else {
 		// new ADS connection may insert new entry to computedSidecarsByNamespace/gatewayDefaultSidecarsByNamespace.
 		oldPushContext.sidecarIndex.derivedSidecarMutex.RLock()
@@ -1887,6 +1940,7 @@ func (ps *PushContext) initVirtualServices(env *Environment) {
 	ps.virtualServiceIndex.publicByGateway = map[string][]*config.Config{}
 	ps.virtualServiceIndex.referencedDestinations = map[string]sets.String{}
 	ps.virtualServiceIndex.referencedWildcards = nil
+	ps.virtualServiceIndex.hosts = map[types.NamespacedName][]host.Name{}
 
 	if features.FilterGatewayClusterConfig {
 		ps.virtualServiceIndex.destinationsByGateway = make(map[string]sets.String)
@@ -1899,6 +1953,7 @@ func (ps *PushContext) initVirtualServices(env *Environment) {
 	for _, virtualService := range vservices {
 		ns := virtualService.Namespace
 		rule := virtualService.Spec.(*networking.VirtualService)
+		ps.virtualServiceIndex.hosts[virtualService.NamespacedName()] = slices.Map(rule.Hosts, func(h string) host.Name { return host.Name(h) })
 		gwNames := getGatewayNames(rule)
 		exportToSet := ps.exportToDefaults.virtualService
 		if len(virtualService.ExportTo) > 0 {
@@ -2026,25 +2081,7 @@ func (ps *PushContext) initDefaultExportMaps() {
 // with the proxy and derive listeners/routes/clusters based on the sidecar
 // scope.
 func (ps *PushContext) initSidecarScopes(env *Environment) {
-	rawSidecarConfigs := env.List(gvk.Sidecar, NamespaceAll)
-
-	sortConfigByCreationTime(rawSidecarConfigs)
-
-	sidecarConfigs := make([]config.Config, 0, len(rawSidecarConfigs))
-	for _, sidecarConfig := range rawSidecarConfigs {
-		sidecar := sidecarConfig.Spec.(*networking.Sidecar)
-		// sidecars with selector take preference
-		if sidecar.WorkloadSelector != nil {
-			sidecarConfigs = append(sidecarConfigs, sidecarConfig)
-		}
-	}
-	for _, sidecarConfig := range rawSidecarConfigs {
-		sidecar := sidecarConfig.Spec.(*networking.Sidecar)
-		// sidecars without selector placed behind
-		if sidecar.WorkloadSelector == nil {
-			sidecarConfigs = append(sidecarConfigs, sidecarConfig)
-		}
-	}
+	sidecarConfigs := orderSidecarConfigs(env.List(gvk.Sidecar, NamespaceAll))
 
 	// Hold reference root namespace's sidecar config
 	// Root namespace can have only one sidecar config object
@@ -2063,21 +2100,145 @@ func (ps *PushContext) initSidecarScopes(env *Environment) {
 	ps.convertSidecarScopes(sidecarConfigs)
 }
 
+// IsRootDefaultSidecar reports whether conf is the mesh root namespace's selectorless default Sidecar.
+func (ps *PushContext) IsRootDefaultSidecar(conf ConfigKey) bool {
+	if conf.Kind != kind.Sidecar || ps == nil || ps.sidecarIndex.meshRootSidecarConfig == nil {
+		return false
+	}
+	root := ps.sidecarIndex.meshRootSidecarConfig
+	return conf.Namespace == root.Namespace && conf.Name == root.Name
+}
+
+func orderSidecarConfigs(rawSidecarConfigs []config.Config) []config.Config {
+	sortConfigByCreationTime(rawSidecarConfigs)
+
+	sidecarConfigs := make([]config.Config, 0, len(rawSidecarConfigs))
+	for _, sidecarConfig := range rawSidecarConfigs {
+		sidecar := sidecarConfig.Spec.(*networking.Sidecar)
+		// sidecars with selector take preference
+		if sidecar.WorkloadSelector != nil {
+			sidecarConfigs = append(sidecarConfigs, sidecarConfig)
+		}
+	}
+	for _, sidecarConfig := range rawSidecarConfigs {
+		sidecar := sidecarConfig.Spec.(*networking.Sidecar)
+		// sidecars without selector placed behind
+		if sidecar.WorkloadSelector == nil {
+			sidecarConfigs = append(sidecarConfigs, sidecarConfig)
+		}
+	}
+	return sidecarConfigs
+}
+
+func (ps *PushContext) updateSidecarScopes(env *Environment, oldPushContext *PushContext, changed sets.Set[types.NamespacedName]) {
+	changedNamespaces := sets.New[string]()
+	for ck := range changed {
+		changedNamespaces.Insert(ck.Namespace)
+	}
+
+	if len(oldPushContext.sidecarIndex.sidecarsByNamespace) > 0 {
+		ps.sidecarIndex.sidecarsByNamespace = maps.Clone(oldPushContext.sidecarIndex.sidecarsByNamespace)
+	}
+	ps.sidecarIndex.meshRootSidecarConfig = oldPushContext.sidecarIndex.meshRootSidecarConfig
+
+	rootNSChanged := false
+	for ns := range changedNamespaces {
+		rawSidecarConfigs := env.List(gvk.Sidecar, ns)
+		if len(rawSidecarConfigs) == 0 {
+			delete(ps.sidecarIndex.sidecarsByNamespace, ns)
+			if ns == ps.Mesh.RootNamespace && ps.sidecarIndex.meshRootSidecarConfig != nil {
+				ps.sidecarIndex.meshRootSidecarConfig = nil
+				rootNSChanged = true
+			}
+			continue
+		}
+
+		sidecarConfigs := orderSidecarConfigs(rawSidecarConfigs)
+		if ns == ps.Mesh.RootNamespace {
+			var rootNSConfig *config.Config
+			for i, sidecarConfig := range sidecarConfigs {
+				if sidecarConfig.Spec.(*networking.Sidecar).WorkloadSelector == nil {
+					rootNSConfig = &sidecarConfigs[i]
+					break
+				}
+			}
+			oldRoot := oldPushContext.sidecarIndex.meshRootSidecarConfig
+			if (oldRoot == nil) != (rootNSConfig == nil) ||
+				(rootNSConfig != nil && (oldRoot.Name != rootNSConfig.Name || changed.Contains(rootNSConfig.NamespacedName()) ||
+					!proto.Equal(oldRoot.Spec.(*networking.Sidecar), rootNSConfig.Spec.(*networking.Sidecar)))) {
+				rootNSChanged = true
+			}
+			ps.sidecarIndex.meshRootSidecarConfig = rootNSConfig
+		}
+
+		prevNs := oldPushContext.sidecarIndex.sidecarsByNamespace[ns]
+		prevByName := make(map[string]*SidecarScope, len(prevNs))
+		for _, sc := range prevNs {
+			prevByName[sc.Name] = sc
+		}
+
+		scopes := make([]*SidecarScope, len(sidecarConfigs))
+		var toConvert []config.Config
+		var toConvertIdx []int
+		for i, sidecarConfig := range sidecarConfigs {
+			if !changed.Contains(sidecarConfig.NamespacedName()) {
+				// The store may already hold a newer spec whose event is still pending. Ordering above uses that
+				// spec, so a scope is reused only if it was built from the same spec.
+				if prev, ok := prevByName[sidecarConfig.Name]; ok && proto.Equal(prev.Sidecar, sidecarConfig.Spec.(*networking.Sidecar)) {
+					// Reused scopes intentionally keep their old Version, matching pushes that share the full index.
+					scopes[i] = prev
+					continue
+				}
+			}
+			toConvert = append(toConvert, sidecarConfig)
+			toConvertIdx = append(toConvertIdx, i)
+		}
+
+		if len(toConvert) > 0 {
+			converted := ps.convertSidecarConfigSlice(toConvert)
+			for j, idx := range toConvertIdx {
+				scopes[idx] = converted[j]
+			}
+		}
+		ps.sidecarIndex.sidecarsByNamespace[ns] = scopes
+	}
+
+	oldPushContext.sidecarIndex.derivedSidecarMutex.RLock()
+	// Safe to clone unconditionally: doGetSidecarScope prefers meshRootSidecarsByNamespace whenever a root
+	// config exists, and cached defaults stay valid if the root default is removed since services did not change.
+	if len(oldPushContext.sidecarIndex.defaultSidecarsByNamespace) > 0 {
+		ps.sidecarIndex.defaultSidecarsByNamespace = maps.Clone(oldPushContext.sidecarIndex.defaultSidecarsByNamespace)
+	}
+	if len(oldPushContext.sidecarIndex.sidecarsForGatewaysByGatewayScope) > 0 {
+		ps.sidecarIndex.sidecarsForGatewaysByGatewayScope = maps.Clone(oldPushContext.sidecarIndex.sidecarsForGatewaysByGatewayScope)
+	}
+	if !rootNSChanged && len(oldPushContext.sidecarIndex.meshRootSidecarsByNamespace) > 0 {
+		ps.sidecarIndex.meshRootSidecarsByNamespace = maps.Clone(oldPushContext.sidecarIndex.meshRootSidecarsByNamespace)
+	}
+	oldPushContext.sidecarIndex.derivedSidecarMutex.RUnlock()
+}
+
 func (ps *PushContext) convertSidecarScopes(sidecarConfigs []config.Config) {
 	if len(sidecarConfigs) == 0 {
 		return
 	}
-	if features.ConvertSidecarScopeConcurrency > 1 {
-		ps.concurrentConvertToSidecarScope(sidecarConfigs)
-	} else {
-		for _, sidecarConfig := range sidecarConfigs {
-			ps.sidecarIndex.sidecarsByNamespace[sidecarConfig.Namespace] = append(ps.sidecarIndex.sidecarsByNamespace[sidecarConfig.Namespace],
-				convertToSidecarScope(ps, &sidecarConfig, sidecarConfig.Namespace))
-		}
+	for _, sc := range ps.convertSidecarConfigSlice(sidecarConfigs) {
+		ps.sidecarIndex.sidecarsByNamespace[sc.Namespace] = append(ps.sidecarIndex.sidecarsByNamespace[sc.Namespace], sc)
 	}
 }
 
-func (ps *PushContext) concurrentConvertToSidecarScope(sidecarConfigs []config.Config) {
+func (ps *PushContext) convertSidecarConfigSlice(sidecarConfigs []config.Config) []*SidecarScope {
+	if features.ConvertSidecarScopeConcurrency > 1 && len(sidecarConfigs) > 1 {
+		return ps.concurrentConvertToSidecarScope(sidecarConfigs)
+	}
+	scopes := make([]*SidecarScope, len(sidecarConfigs))
+	for i := range sidecarConfigs {
+		scopes[i] = convertToSidecarScope(ps, &sidecarConfigs[i], sidecarConfigs[i].Namespace)
+	}
+	return scopes
+}
+
+func (ps *PushContext) concurrentConvertToSidecarScope(sidecarConfigs []config.Config) []*SidecarScope {
 	type taskItem struct {
 		idx int
 		cfg config.Config
@@ -2110,9 +2271,7 @@ func (ps *PushContext) concurrentConvertToSidecarScope(sidecarConfigs []config.C
 	close(taskItems)
 	wg.Wait()
 
-	for _, sc := range sidecarScopes {
-		ps.sidecarIndex.sidecarsByNamespace[sc.Namespace] = append(ps.sidecarIndex.sidecarsByNamespace[sc.Namespace], sc)
-	}
+	return sidecarScopes
 }
 
 // Split out of DestinationRule expensive conversions - once per push.
@@ -2177,11 +2336,13 @@ func (ps *PushContext) setDestinationRules(configs []config.Config) {
 	exportedDestRulesByNamespace := make(map[string]*consolidatedDestRules)
 	rootNamespaceLocalDestRules := newConsolidatedDestRules()
 	var passthroughHosts []host.Name
+	hosts := make(map[types.NamespacedName]host.Name, len(configs))
 
 	for i := range configs {
 		rule := configs[i].Spec.(*networking.DestinationRule)
 
 		rule.Host = string(ResolveShortnameToFQDN(rule.Host, configs[i].Meta))
+		hosts[configs[i].NamespacedName()] = host.Name(rule.Host)
 		if hasPassthroughLoadBalancer(rule) {
 			passthroughHosts = append(passthroughHosts, host.Name(rule.Host))
 		}
@@ -2238,6 +2399,7 @@ func (ps *PushContext) setDestinationRules(configs []config.Config) {
 	ps.destinationRuleIndex.exportedByNamespace = exportedDestRulesByNamespace
 	ps.destinationRuleIndex.rootNamespaceLocal = rootNamespaceLocalDestRules
 	ps.destinationRuleIndex.passthroughHosts = passthroughHosts
+	ps.destinationRuleIndex.hosts = hosts
 }
 
 // hasPassthroughLoadBalancer mirrors the traffic policies cluster building passes to BestEffortInferServiceMTLSMode.
@@ -2372,8 +2534,13 @@ func (ps *PushContext) TrafficExtensionsByListenerInfo(proxy *Proxy, info Listen
 	return matchedFilters
 }
 
-// pre computes envoy filters per namespace
-func (ps *PushContext) initEnvoyFilters(env *Environment, changed sets.Set[types.NamespacedName], previousIndex map[string][]*EnvoyFilterWrapper) {
+// pre computes envoy filters per namespace. For incremental updates, it returns the union of the old and new
+// xDS impacts of each changed filter.
+func (ps *PushContext) initEnvoyFilters(
+	env *Environment,
+	changed sets.Set[types.NamespacedName],
+	previousIndex map[string][]*EnvoyFilterWrapper,
+) map[ConfigKey]envoyFilterTypeImpacts {
 	if changed == nil || previousIndex == nil {
 		envoyFilterConfigs := env.List(gvk.EnvoyFilter, NamespaceAll)
 		for _, envoyFilterConfig := range envoyFilterConfigs {
@@ -2385,43 +2552,49 @@ func (ps *PushContext) initEnvoyFilters(env *Environment, changed sets.Set[types
 		for _, filters := range ps.envoyFiltersByNamespace {
 			sortEnvoyFilters(filters)
 		}
-		return
+		return nil
 	}
 
-	changedNamespaces := sets.New[string]()
+	changedByNamespace := map[string][]string{}
 	for ck := range changed {
-		changedNamespaces.Insert(ck.Namespace)
+		changedByNamespace[ck.Namespace] = append(changedByNamespace[ck.Namespace], ck.Name)
 	}
 
 	ps.envoyFiltersByNamespace = maps.Clone(previousIndex)
+	impacts := make(map[ConfigKey]envoyFilterTypeImpacts, len(changed))
 
-	for ns := range changedNamespaces {
-		envoyFilterConfigs := env.List(gvk.EnvoyFilter, ns)
-		if len(envoyFilterConfigs) == 0 {
+	for ns, names := range changedByNamespace {
+		// Only changed filters are read from the store. Unchanged filters keep their previous wrapper, even if the
+		// store already reflects a pending update or deletion, until their own event arrives. This keeps the
+		// old and new indexes differing only by changed keys, so recorded push impacts cover every change.
+		efws := make([]*EnvoyFilterWrapper, 0, len(previousIndex[ns])+len(names))
+		for _, efw := range previousIndex[ns] {
+			if changed.Contains(types.NamespacedName{Namespace: ns, Name: efw.Name}) {
+				impacts[ConfigKey{Kind: kind.EnvoyFilter, Name: efw.Name, Namespace: ns}] = efw.impacts
+				continue
+			}
+			efws = append(efws, efw)
+		}
+		for _, name := range names {
+			key := ConfigKey{Kind: kind.EnvoyFilter, Name: name, Namespace: ns}
+			// Record every changed key, even if absent from both indexes, so it does not fall back to a full push.
+			imp := impacts[key]
+			if cfg := env.ConfigStore.Get(gvk.EnvoyFilter, name, ns); cfg != nil {
+				efw := convertToEnvoyFilterWrapper(cfg)
+				efws = append(efws, efw)
+				imp = imp.merge(efw.impacts)
+			}
+			impacts[key] = imp
+		}
+		if len(efws) == 0 {
 			delete(ps.envoyFiltersByNamespace, ns)
 			continue
-		}
-
-		prevNs, ok := previousIndex[ns]
-		efws := make([]*EnvoyFilterWrapper, 0, len(envoyFilterConfigs))
-		for _, envoyFilterConfig := range envoyFilterConfigs {
-			if ok && !changed.Contains(envoyFilterConfig.NamespacedName()) {
-				// this is a changed namespace, but this specific config is not changed, we can reuse the previous
-				f := slices.FindFunc(prevNs, func(efw *EnvoyFilterWrapper) bool {
-					return efw.Name == envoyFilterConfig.Name
-				})
-				if f != nil {
-					efws = append(efws, *f)
-					continue
-				}
-			}
-			// Rebuild the envoy filter in all other cases.
-			efws = append(efws, convertToEnvoyFilterWrapper(&envoyFilterConfig))
 		}
 
 		sortEnvoyFilters(efws)
 		ps.envoyFiltersByNamespace[ns] = efws
 	}
+	return impacts
 }
 
 func sortEnvoyFilters(filters []*EnvoyFilterWrapper) {
@@ -2544,6 +2717,31 @@ func (ps *PushContext) initGateways(env *Environment) {
 	}
 }
 
+// kubernetesGatewayParent returns the Kubernetes Gateway parent for a given
+// Istio Gateway config, and a boolean representing whether a parentGateway exists.
+func kubernetesGatewayParent(gatewayConfig config.Config) (types.NamespacedName, bool) {
+	if parent := gatewayConfig.Annotations[constants.InternalGatewayParent]; parent != "" {
+		namespace, name, found := strings.Cut(parent, "/")
+		if found && namespace != "" && name != "" {
+			return types.NamespacedName{Namespace: namespace, Name: name}, true
+		}
+	}
+	for parent := range strings.SplitSeq(gatewayConfig.Annotations[constants.InternalParentNames], ",") {
+		encoded, found := strings.CutPrefix(parent, gvk.KubernetesGateway.Kind+"/")
+		if !found {
+			continue
+		}
+		namespaceSeparator := strings.LastIndexByte(encoded, '.')
+		if namespaceSeparator < 0 {
+			continue
+		}
+		nameAndSection, namespace := encoded[:namespaceSeparator], encoded[namespaceSeparator+1:]
+		name, _, _ := strings.Cut(nameAndSection, "/")
+		return types.NamespacedName{Namespace: namespace, Name: name}, true
+	}
+	return types.NamespacedName{}, false
+}
+
 func (ps *PushContext) initAmbient(env *Environment) {
 	ps.ambientIndex = env
 }
@@ -2561,6 +2759,7 @@ type gatewayWithInstances struct {
 	// This supports the legacy behavior of selecting gateways by pod label selector
 	legacyGatewaySelector bool
 	instances             []ServiceTarget
+	clientCertificateRef  string
 }
 
 func (ps *PushContext) mergeGateways(proxy *Proxy) *MergedGateway {
@@ -2574,6 +2773,11 @@ func (ps *PushContext) mergeGateways(proxy *Proxy) *MergedGateway {
 	}
 
 	for _, cfg := range configs {
+		var clientCertificateRef string
+		parentGateway, ok := kubernetesGatewayParent(cfg)
+		if ok {
+			clientCertificateRef = ps.GatewayAPIController.GetGatewayBackendClientCredentialName(parentGateway)
+		}
 		gw := cfg.Spec.(*networking.Gateway)
 		if gwsvcstr, f := cfg.Annotations[InternalGatewayServiceAnnotation]; f {
 			gwsvcs := strings.Split(gwsvcstr, ",")
@@ -2587,15 +2791,15 @@ func (ps *PushContext) mergeGateways(proxy *Proxy) *MergedGateway {
 			}
 			// Only if we have a matching instance should we apply the configuration
 			if len(matchingInstances) > 0 {
-				gatewayInstances = append(gatewayInstances, gatewayWithInstances{cfg, false, matchingInstances})
+				gatewayInstances = append(gatewayInstances, gatewayWithInstances{cfg, false, matchingInstances, clientCertificateRef})
 			}
 		} else if gw.GetSelector() == nil {
 			// no selector. Applies to all workloads asking for the gateway
-			gatewayInstances = append(gatewayInstances, gatewayWithInstances{cfg, true, proxy.ServiceTargets})
+			gatewayInstances = append(gatewayInstances, gatewayWithInstances{cfg, true, proxy.ServiceTargets, clientCertificateRef})
 		} else {
 			gatewaySelector := labels.Instance(gw.GetSelector())
 			if gatewaySelector.SubsetOf(proxy.Labels) {
-				gatewayInstances = append(gatewayInstances, gatewayWithInstances{cfg, true, proxy.ServiceTargets})
+				gatewayInstances = append(gatewayInstances, gatewayWithInstances{cfg, true, proxy.ServiceTargets, clientCertificateRef})
 			}
 		}
 	}

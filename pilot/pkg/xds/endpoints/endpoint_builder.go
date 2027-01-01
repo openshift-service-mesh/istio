@@ -102,7 +102,7 @@ func NewEndpointBuilder(clusterName string, proxy *model.Proxy, push *model.Push
 	svc := proxy.SidecarScope.GetService(hostname)
 	var dr *model.ConsolidatedDestRule
 	if svc != nil {
-		dr = proxy.SidecarScope.DestinationRule(model.TrafficDirectionOutbound, proxy, svc.Hostname)
+		dr = DestinationRuleForCluster(proxy, dir, svc.Hostname)
 	}
 
 	return *NewCDSEndpointBuilder(
@@ -110,6 +110,19 @@ func NewEndpointBuilder(clusterName string, proxy *model.Proxy, push *model.Push
 		dir, subsetName, hostname, port,
 		svc, dr,
 	)
+}
+
+// DestinationRuleForCluster returns the DestinationRule whose policy CDS applies to the cluster.
+// Waypoint inbound-vip clusters resolve the rule as inbound, which ignores workload selectors.
+func DestinationRuleForCluster(proxy *model.Proxy, dir model.TrafficDirection, hostname host.Name) *model.ConsolidatedDestRule {
+	if dir == model.TrafficDirectionInboundVIP {
+		if proxy.IsAmbientEastWestGateway() {
+			// East-west gateways build inbound-vip clusters without a DestinationRule.
+			return nil
+		}
+		return proxy.SidecarScope.DestinationRule(model.TrafficDirectionInbound, proxy, hostname)
+	}
+	return proxy.SidecarScope.DestinationRule(model.TrafficDirectionOutbound, proxy, hostname)
 }
 
 // NewCDSEndpointBuilder allows setting some fields directly when we already
@@ -141,7 +154,6 @@ func NewCDSEndpointBuilder(
 		isSelfDiscoveryCluster:          clusterName == util.SelfDiscoveryCluster,
 	}
 
-	b.supportsUnhealthyEndpoints = supportsUnhealthyEndpoints(service, b.DestinationRule(), port, subsetName)
 	b.populateSubsetInfo()
 	b.populateFailoverPriorityLabels()
 	if features.EnableAmbientMultiNetwork {
@@ -170,17 +182,15 @@ func (b *EndpointBuilder) WithSubset(subset string) *EndpointBuilder {
 	subsetBuilder := *b
 	subsetBuilder.subsetName = subset
 	subsetBuilder.populateSubsetInfo()
-	subsetBuilder.supportsUnhealthyEndpoints = supportsUnhealthyEndpoints(
-		subsetBuilder.service, subsetBuilder.DestinationRule(), subsetBuilder.port, subsetBuilder.subsetName,
-	)
 	return &subsetBuilder
 }
 
 func (b *EndpointBuilder) populateSubsetInfo() {
 	if b.dir == model.TrafficDirectionInboundVIP {
-		b.subsetName = strings.TrimPrefix(b.subsetName, "http/")
-		b.subsetName = strings.TrimPrefix(b.subsetName, "tcp/")
+		// Waypoint cluster names encode <protocol>[/<subset>]. A bare protocol has no subset.
+		_, b.subsetName, _ = strings.Cut(b.subsetName, "/")
 	}
+	b.supportsUnhealthyEndpoints = supportsUnhealthyEndpoints(b.service, b.DestinationRule(), b.port, b.subsetName)
 	b.mtlsChecker = newMtlsChecker(b.push, b.proxy.SidecarScope.AuthnPolicies, b.port, b.destinationRule.GetRule(), b.subsetName)
 	b.subsetLabels = getSubSetLabels(b.DestinationRule(), b.subsetName)
 }
@@ -351,7 +361,13 @@ func (b *EndpointBuilder) Cacheable() bool {
 	// If service is not defined, we cannot do any caching as we will not have a way to
 	// invalidate the results.
 	// Service being nil means the EDS will be empty anyways, so not much lost here.
-	return b.service != nil
+	if b.service == nil {
+		return false
+	}
+	// The cache key includes the port through the cluster name but doesn't reflect the service's
+	// port list after SidecarScope trimming. Skip caching empty results for missing ports so
+	// proxies that see the full service can still get endpoints for those ports.
+	return b.servicePort(b.port) != nil
 }
 
 func (b *EndpointBuilder) DependentConfigs() []model.ConfigHash {

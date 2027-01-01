@@ -17,12 +17,14 @@ package core
 import (
 	"math"
 	"strconv"
+	"sync/atomic"
 
 	cluster "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
 	matcher "github.com/envoyproxy/go-control-plane/envoy/config/common/matcher/v3"
 	core "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	route "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
 	clientsidewrr "github.com/envoyproxy/go-control-plane/envoy/extensions/load_balancing_policies/client_side_weighted_round_robin/v3"
+	lbcommon "github.com/envoyproxy/go-control-plane/envoy/extensions/load_balancing_policies/common/v3"
 	proxyprotocol "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/proxy_protocol/v3"
 	http "github.com/envoyproxy/go-control-plane/envoy/extensions/upstreams/http/v3"
 	matchertype "github.com/envoyproxy/go-control-plane/envoy/type/matcher/v3"
@@ -57,23 +59,33 @@ func (cb *ClusterBuilder) applyTrafficPolicy(service *model.Service, opts buildC
 	}
 	cb.applyConnectionPool(opts.mesh, opts.mutable, connectionPool, retryBudget)
 	if opts.direction != model.TrafficDirectionInbound {
-		applyOutlierDetection(service, opts.mutable.cluster, outlierDetection)
-		if outlierDetection != nil && len(outlierDetection.OutlierDetectionHttpErrorCodes) > 0 {
-			applyOutlierDetectionErrorCodes(opts.mutable, outlierDetection.OutlierDetectionHttpErrorCodes)
+		// A headless HBONE cluster has one endpoint, connect_originate, for all pods of the Service, so outlier
+		// detection and load balancing are not applied:
+		//   - Outlier detection would count the errors of all pods against the one endpoint. Istio disables the
+		//     panic threshold by default (see applyOutlierDetection), and Envoy always ejects at least one host,
+		//     so an ejection would stop all traffic to the Service.
+		//   - Load balancing has no effect with one endpoint. Some settings break the cluster: PASSTHROUGH
+		//     changes it back to ORIGINAL_DST, and locality distribute removes the endpoint, which has no locality.
+		if !opts.mutable.headlessHBONE {
+			applyOutlierDetection(service, opts.mutable.cluster, outlierDetection)
+			if outlierDetection != nil && len(outlierDetection.OutlierDetectionHttpErrorCodes) > 0 {
+				applyOutlierDetectionErrorCodes(opts.mutable, outlierDetection.OutlierDetectionHttpErrorCodes)
+			}
+			enableSelfDiscovery := cb.proxyMetadata != nil && bool(cb.proxyMetadata.EnableSelfDiscovery)
+			applyLoadBalancer(
+				service, opts.mutable.cluster, loadBalancer, opts.port, cb.locality,
+				cb.proxyLabels, opts.mesh, opts.mutable.dnsWrappedLocalityLbEndpoints,
+				cb.proxyType, cb.proxyID, enableSelfDiscovery, cb.selfDiscoveryWarned,
+			)
 		}
-		enableSelfDiscovery := cb.proxyMetadata != nil && bool(cb.proxyMetadata.EnableSelfDiscovery)
-		applyLoadBalancer(
-			service, opts.mutable.cluster, loadBalancer, opts.port, cb.locality,
-			cb.proxyLabels, opts.mesh, opts.mutable.dnsWrappedLocalityLbEndpoints,
-			cb.proxyType, cb.proxyID, enableSelfDiscovery,
-		)
 		if opts.clusterMode != SniDnatClusterMode {
 			autoMTLSEnabled := opts.mesh.GetEnableAutoMtls().Value
 			tls, mtlsCtxType := cb.buildUpstreamTLSSettings(tls, opts.serviceAccounts, opts.istioMtlsSni,
 				autoMTLSEnabled, opts.meshExternal, opts.serviceMTLSMode)
 			cb.applyUpstreamTLSSettings(&opts, tls, mtlsCtxType)
 			cb.applyUpstreamProxyProtocol(&opts, proxyProtocol)
-			if cb.hboneConnectWaitEligible(opts.mutable.cluster, service, opts.policy) {
+			if cb.hboneConnectWaitEligible(opts.mutable.cluster, service, opts.policy) ||
+				(opts.mutable.headlessHBONE && cb.hboneConnectWait && hboneConnectWaitPolicyEligible(opts.policy)) {
 				for _, match := range opts.mutable.cluster.TransportSocketMatches {
 					if match.Name == "hbone" {
 						match.TransportSocket = util.FullMetadataPassthroughHBONEOriginationAdapterTransportSocket()
@@ -331,6 +343,7 @@ func applyLoadBalancer(
 	proxyType model.NodeType,
 	proxyID string,
 	enableSelfDiscovery bool,
+	selfDiscoveryWarned *atomic.Bool,
 ) {
 	// DFP clusters (DYNAMIC_DNS ServiceEntries) use CLUSTER_PROVIDED LB policy
 	if c.LbPolicy == cluster.Cluster_CLUSTER_PROVIDED {
@@ -356,7 +369,7 @@ func applyLoadBalancer(
 	}
 	lbSettings.ApplyToCluster(
 		c, wrappedLocalityLbEndpoints, locality, proxyLabels,
-		proxyType == model.Waypoint, proxyID, enableSelfDiscovery,
+		proxyType == model.Waypoint, proxyID, enableSelfDiscovery, selfDiscoveryWarned,
 	)
 
 	if c.GetType() == cluster.Cluster_ORIGINAL_DST {
@@ -375,7 +388,7 @@ func applyLoadBalancer(
 	// `load_balancing_policy` rather than the `lb_policy` enum, so handle it before the
 	// simple LB policies and return early.
 	if lb.GetBackendUtilization() != nil {
-		applyBackendUtilizationLoadBalancer(c, lb.GetBackendUtilization())
+		applyBackendUtilizationLoadBalancer(c, lb)
 		return
 	}
 
@@ -491,6 +504,20 @@ func setWarmup(warmup *networking.WarmupConfiguration) *cluster.Cluster_SlowStar
 		SlowStartWindow:  warmup.Duration,
 		Aggression:       &core.RuntimeDouble{DefaultValue: aggression, RuntimeKey: "("},
 		MinWeightPercent: &xdstype.Percent{Value: minWeightPercent},
+	}
+}
+
+// buildSlowStartConfig translates the warmup configuration for the extension based load balancing
+// policies. It returns nil if warmup is not set.
+func buildSlowStartConfig(warmup *networking.WarmupConfiguration) *lbcommon.SlowStartConfig {
+	if warmup == nil {
+		return nil
+	}
+	slowStart := setWarmup(warmup)
+	return &lbcommon.SlowStartConfig{
+		SlowStartWindow:  slowStart.GetSlowStartWindow(),
+		Aggression:       slowStart.GetAggression(),
+		MinWeightPercent: slowStart.GetMinWeightPercent(),
 	}
 }
 
@@ -643,7 +670,7 @@ func applyOutlierDetectionErrorCodes(mc *clusterWrapper, codes []uint32) {
 // be configured through the extension based `load_balancing_policy` field.
 // TODO(wbpcode): We should consider to migrate all load balancing policies to use the extension based
 // `load_balancing_policy` field because the legacy `lb_policy` enum will be deprecated.
-func applyBackendUtilizationLoadBalancer(c *cluster.Cluster, bu *networking.LoadBalancerSettings_BackendUtilizationLB) {
+func applyBackendUtilizationLoadBalancer(c *cluster.Cluster, lb *networking.LoadBalancerSettings) {
 	// Envoy rejects a cluster that combines `load_balancing_policy` with any of the partial
 	// `common_lb_config` fields, so drop them. `zone_aware_lb_config` and
 	// `locality_weighted_lb_config` share the `locality_config_specifier` oneof, while
@@ -653,21 +680,33 @@ func applyBackendUtilizationLoadBalancer(c *cluster.Cluster, bu *networking.Load
 		c.CommonLbConfig.ConsistentHashingLbConfig = nil
 	}
 
+	// `lb_policy` is ignored by Envoy whenever `load_balancing_policy` is set, but it is an enum
+	// defaulting to ROUND_ROBIN, so set it explicitly to avoid any confusion.
+	c.LbPolicy = cluster.Cluster_LOAD_BALANCING_POLICY_CONFIG
+	c.LbConfig = nil
+	c.LoadBalancingPolicy = BuildBackendUtilizationPolicy(lb.GetBackendUtilization(), buildSlowStartConfig(lb.GetWarmup()))
+}
+
+// BuildBackendUtilizationPolicy translates the backendUtilization settings into an extension based
+// load balancing policy holding a single `client_side_weighted_round_robin` entry. It is shared by
+// the Envoy and proxyless gRPC cluster generators. slowStart is only supported by Envoy, and is nil for
+// proxyless gRPC.
+func BuildBackendUtilizationPolicy(
+	bu *networking.LoadBalancerSettings_BackendUtilizationLB,
+	slowStart *lbcommon.SlowStartConfig,
+) *cluster.LoadBalancingPolicy {
 	cswrr := &clientsidewrr.ClientSideWeightedRoundRobin{
 		BlackoutPeriod:                     bu.GetWeightStabilizationPeriod(),
 		WeightExpirationPeriod:             bu.GetWeightExpirationPeriod(),
 		WeightUpdatePeriod:                 bu.GetWeightUpdatePeriod(),
 		MetricNamesForComputingUtilization: bu.GetMetricNamesForComputingUtilization(),
-		// Envoy defaults this to 1.0 while the Istio API defaults it to 0 (disabled), so it must
-		// always be set explicitly.
+		SlowStartConfig:                    slowStart,
+		// Envoy and gRPC default this to 1.0 while the Istio API defaults it to 0 (disabled), so it
+		// must always be set explicitly.
 		ErrorUtilizationPenalty: &wrapperspb.FloatValue{Value: float32(bu.GetErrorUtilizationPenaltyPercent()) / 100.0},
 	}
 
-	// `lb_policy` is ignored by Envoy whenever `load_balancing_policy` is set, but it is an enum
-	// defaulting to ROUND_ROBIN, so set it explicitly to avoid any confusion.
-	c.LbPolicy = cluster.Cluster_LOAD_BALANCING_POLICY_CONFIG
-	c.LbConfig = nil
-	c.LoadBalancingPolicy = &cluster.LoadBalancingPolicy{
+	return &cluster.LoadBalancingPolicy{
 		Policies: []*cluster.LoadBalancingPolicy_Policy{
 			{
 				TypedExtensionConfig: &core.TypedExtensionConfig{

@@ -162,11 +162,24 @@ func edsNeedsPush(req *model.PushRequest, proxy *model.Proxy) bool {
 	if res, ok := xdsNeedsPush(req, proxy); ok {
 		return res
 	}
+	// Backend client identity changes replace upstream TLS settings on existing clusters.
+	// Envoy needs an EDS update to finish warming their replacements.
+	if gatewayBackendClientCredentialChanged(req, proxy) {
+		return true
+	}
 	// CDS needs to be pushed for waypoint proxies on kind.Address changes, so we need to push EDS as well.
 	if proxy.Type == model.Waypoint && waypointNeedsPush(req, proxy) {
 		return true
 	}
 	for config := range req.ConfigsUpdated {
+		if config.Kind == kind.EnvoyFilter {
+			// CDS-impacting EnvoyFilters may replace existing clusters, and Envoy may need an EDS
+			// response to finish warming the replacements.
+			if req.EnvoyFilterImpact(config, proxy)&model.EnvoyFilterImpactCDS != 0 {
+				return true
+			}
+			continue
+		}
 		if !skippedEdsConfigs.Contains(config.Kind) {
 			return true
 		}
@@ -179,7 +192,7 @@ func (eds *EdsGenerator) Generate(proxy *model.Proxy, w *model.WatchedResource, 
 		return nil, model.DefaultXdsLogDetails, nil
 	}
 
-	resources, logDetails := eds.buildEndpoints(proxy, req, w, canSendPartialFullPushes(req))
+	resources, logDetails := eds.buildEndpoints(proxy, req, w, canSendPartialFullPushes(req, proxy))
 	return resources, logDetails, nil
 }
 
@@ -190,17 +203,24 @@ func (eds *EdsGenerator) GenerateDeltas(proxy *model.Proxy, req *model.PushReque
 		return nil, nil, model.DefaultXdsLogDetails, false, nil
 	}
 
-	partialPush := canSendPartialFullPushes(req)
+	partialPush := canSendPartialFullPushes(req, proxy)
 	resources, logs := eds.buildEndpoints(proxy, req, w, partialPush)
 	return resources, nil, logs, partialPush, nil
 }
 
-func canSendPartialFullPushes(req *model.PushRequest) bool {
-	if req.Forced {
+func canSendPartialFullPushes(req *model.PushRequest, proxy *model.Proxy) bool {
+	if req.Forced || gatewayBackendClientCredentialChanged(req, proxy) {
 		return false
 	}
 
 	for cfg := range req.ConfigsUpdated {
+		if cfg.Kind == kind.EnvoyFilter {
+			// Any existing cluster may be replaced, so endpoints must be sent for all of them.
+			if req.EnvoyFilterImpact(cfg, proxy)&model.EnvoyFilterImpactCDS != 0 {
+				return false
+			}
+			continue
+		}
 		// Skipped kinds do not affect EDS and may be coalesced with an update that does.
 		// TODO(ilrudie): Address can affect waypoint endpoint tunnel metadata. We cannot determine
 		// which services are affected, so Address updates must conservatively trigger full EDS.
@@ -218,6 +238,20 @@ func canSendPartialFullPushes(req *model.PushRequest) bool {
 	}
 
 	return true
+}
+
+func gatewayBackendClientCredentialChanged(req *model.PushRequest, proxy *model.Proxy) bool {
+	if proxy.Type != model.Router || !model.HasConfigsOfKind(req.ConfigsUpdated, kind.Gateway) {
+		return false
+	}
+	var previous, current string
+	if proxy.PrevMergedGateway != nil {
+		previous = proxy.PrevMergedGateway.BackendClientCredential
+	}
+	if proxy.MergedGateway != nil {
+		current = proxy.MergedGateway.BackendClientCredential
+	}
+	return previous != current
 }
 
 func (eds *EdsGenerator) buildEndpoints(proxy *model.Proxy,
@@ -278,7 +312,7 @@ func (eds *EdsGenerator) buildEndpoints(proxy *model.Proxy,
 		var dr *model.ConsolidatedDestRule
 		if svc != nil && !isSelfDiscoveryCluster {
 			// disable DR lookup for self discovery cluster, we don't need to apply subsetting or traffic policies.
-			dr = proxy.SidecarScope.DestinationRule(model.TrafficDirectionOutbound, proxy, svc.Hostname)
+			dr = endpoints.DestinationRuleForCluster(proxy, dir, svc.Hostname)
 		}
 
 		// If no service or destination rule update affects this cluster, check peer authentication before recomputing.
