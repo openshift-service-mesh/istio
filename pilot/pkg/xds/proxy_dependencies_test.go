@@ -19,6 +19,7 @@ import (
 	"testing"
 
 	envoycore "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
+	"k8s.io/apimachinery/pkg/types"
 
 	"istio.io/api/label"
 	mesh "istio.io/api/mesh/v1alpha1"
@@ -27,12 +28,14 @@ import (
 	"istio.io/api/type/v1beta1"
 	"istio.io/istio/pilot/pkg/features"
 	"istio.io/istio/pilot/pkg/model"
+	"istio.io/istio/pilot/pkg/model/credentials"
 	"istio.io/istio/pilot/pkg/networking/core"
 	v3 "istio.io/istio/pilot/pkg/xds/v3"
 	"istio.io/istio/pkg/cluster"
 	"istio.io/istio/pkg/config"
 	"istio.io/istio/pkg/config/constants"
 	"istio.io/istio/pkg/config/host"
+	"istio.io/istio/pkg/config/protocol"
 	"istio.io/istio/pkg/config/schema/gvk"
 	"istio.io/istio/pkg/config/schema/kind"
 	"istio.io/istio/pkg/config/visibility"
@@ -43,6 +46,87 @@ import (
 	"istio.io/istio/pkg/util/sets"
 	"istio.io/istio/pkg/workloadapi"
 )
+
+func TestGatewayBackendClientCredentialEDS(t *testing.T) {
+	services := []*model.Service{}
+	clusters := sets.New[string]()
+	for _, name := range []string{"eds-1.default.svc.cluster.local", "eds-2.default.svc.cluster.local"} {
+		services = append(services, &model.Service{
+			Hostname: host.Name(name),
+			Ports: model.PortList{{
+				Name: "http", Port: 80, Protocol: protocol.HTTP,
+			}},
+			Attributes: model.ServiceAttributes{Namespace: "default"},
+		})
+		clusters.Insert("outbound|80||" + name)
+	}
+	cg := core.NewConfigGenTest(t, core.TestOptions{
+		Services: services,
+		Configs: []config.Config{{
+			Meta: config.Meta{
+				GroupVersionKind: gvk.Gateway, Name: "gateway", Namespace: "default",
+				Annotations: map[string]string{constants.InternalGatewayParent: "default/gateway"},
+			},
+			Spec: &networking.Gateway{Servers: []*networking.Server{{
+				Port: &networking.Port{Number: 80, Name: "http", Protocol: "HTTP"}, Hosts: []string{"*"},
+			}}},
+		}},
+	})
+	parent := types.NamespacedName{Namespace: "default", Name: "gateway"}
+	refs := map[types.NamespacedName]string{}
+	push := cg.PushContext()
+	push.GatewayAPIController = model.FakeController{BackendClientCredentials: refs}
+	gen := &EdsGenerator{Cache: model.DisabledCache{}, EndpointIndex: cg.Env().EndpointIndex}
+	watch := &model.WatchedResource{TypeUrl: v3.EndpointType, ResourceNames: clusters}
+	const (
+		a = "kubernetes-gateway://default/client-a"
+		b = "kubernetes-gateway://default/client-b"
+	)
+	for _, tt := range []struct {
+		name, previous, current string
+	}{
+		{"unconfigured", "", ""},
+		{"unchanged", a, a},
+		{"added", "", a},
+		{"replaced", a, b},
+		{"removed", a, ""},
+		{"invalidated", a, credentials.InvalidSecretTypeURI},
+		{"recovered", credentials.InvalidSecretTypeURI, a},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			refs[parent] = tt.previous
+			proxy := cg.SetupProxy(&model.Proxy{Type: model.Router})
+			refs[parent] = tt.current
+			proxy.SetGatewaysForProxy(push)
+			for _, mixed := range []bool{false, true} {
+				t.Run(fmt.Sprintf("mixed=%v", mixed), func(t *testing.T) {
+					updates := sets.New(model.ConfigKey{Kind: kind.Gateway, Name: "gateway", Namespace: "default"})
+					want := sets.New[string]()
+					if mixed {
+						updates.Insert(model.ConfigKey{Kind: kind.Endpoints, Name: "eds-1.default.svc.cluster.local", Namespace: "default"})
+						want.Insert("outbound|80||eds-1.default.svc.cluster.local")
+					}
+					if tt.previous != tt.current {
+						want = clusters
+					}
+					req := &model.PushRequest{Push: push, ConfigsUpdated: updates}
+					resources, _, err := gen.Generate(proxy, watch, req)
+					assert.NoError(t, err)
+					delta, removed, _, _, err := gen.GenerateDeltas(proxy, req, watch)
+					assert.NoError(t, err)
+					assert.Equal(t, len(removed), 0)
+					for _, result := range []model.Resources{resources, delta} {
+						got := sets.New[string]()
+						for _, resource := range result {
+							got.Insert(resource.Name)
+						}
+						assert.Equal(t, got, want)
+					}
+				})
+			}
+		})
+	}
+}
 
 func TestWorkloadSubscriberNeedsAddressPush(t *testing.T) {
 	test.SetForTest(t, &features.ScopedAddressPushes, true)
@@ -1050,7 +1134,7 @@ func TestCanSendPartialFullPushesIgnoresSkippedConfigs(t *testing.T) {
 					endpoint,
 					model.ConfigKey{Kind: skippedKind, Name: "unrelated"},
 				),
-			}), true)
+			}, &model.Proxy{Type: model.SidecarProxy}), true)
 		})
 	}
 }
@@ -1085,7 +1169,7 @@ func TestCanSendPartialFullPushesConservativeFallbacks(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, canSendPartialFullPushes(tt.req), false)
+			assert.Equal(t, canSendPartialFullPushes(tt.req, &model.Proxy{Type: model.SidecarProxy}), false)
 		})
 	}
 }
@@ -1132,6 +1216,23 @@ func TestCheckConnectionIdentity(t *testing.T) {
 			sa:        "serviceaccount",
 			namespace: "namespace",
 			success:   false,
+		},
+		{
+			name: "empty identity namespace without proxy namespace",
+			identity: []string{
+				spiffe.Identity{TrustDomain: "cluster.local", Namespace: "", ServiceAccount: "serviceaccount"}.String(),
+			},
+			sa:      "serviceaccount",
+			success: false,
+		},
+		{
+			name: "empty identity namespace skipped for later match",
+			identity: []string{
+				spiffe.Identity{TrustDomain: "cluster.local", Namespace: "", ServiceAccount: "serviceaccount"}.String(),
+				spiffe.Identity{TrustDomain: "cluster.local", Namespace: "namespace", ServiceAccount: "serviceaccount"}.String(),
+			},
+			sa:      "serviceaccount",
+			success: true,
 		},
 	}
 	for _, tt := range cases {
@@ -1710,4 +1811,376 @@ func TestWaypointScopeFollowsAttachment(t *testing.T) {
 	})
 	assert.Equal(t, proxy.SidecarScope.GetService(second.Hostname) == nil, true)
 	assert.Equal(t, proxy.SidecarScope.GetService(first.Hostname) != nil, true)
+}
+
+func TestComputeProxyStateSidecarScopedReset(t *testing.T) {
+	sc := func(ns, name string, hosts ...string) config.Config {
+		return config.Config{
+			Meta: config.Meta{GroupVersionKind: gvk.Sidecar, Namespace: ns, Name: name},
+			Spec: &networking.Sidecar{Egress: []*networking.IstioEgressListener{{Hosts: hosts}}},
+		}
+	}
+
+	rootNS := "istio-system"
+	cg := core.NewConfigGenTest(t, core.TestOptions{
+		Configs: []config.Config{
+			sc(rootNS, "root-default", "./*"),
+			sc("ns-a", "sc-a", "./*"),
+		},
+	})
+	server := &DiscoveryServer{Env: cg.Env()}
+	push1 := cg.PushContext()
+
+	newProxy := func(typ model.NodeType, ns string) *model.Proxy {
+		p := &model.Proxy{
+			Type:            typ,
+			ConfigNamespace: ns,
+			Metadata:        &model.NodeMetadata{},
+			XdsNode:         &envoycore.Node{},
+			LastPushContext: push1,
+		}
+		server.computeProxyState(p, nil)
+		return p
+	}
+
+	sidecarA := newProxy(model.SidecarProxy, "ns-a")
+	sidecarB := newProxy(model.SidecarProxy, "ns-b")
+	sidecarRoot := newProxy(model.SidecarProxy, rootNS)
+	router := newProxy(model.Router, "ns-a")
+	waypoint := newProxy(model.Waypoint, "ns-a")
+
+	oldA, oldB, oldRoot := sidecarA.SidecarScope, sidecarB.SidecarScope, sidecarRoot.SidecarScope
+	oldRouter, oldWaypoint := router.SidecarScope, waypoint.SidecarScope
+
+	// Deleting ns-a/sc-a resets only SidecarProxy in ns-a; other namespaces, routers, and waypoints keep their scopes.
+	assert.NoError(t, cg.Env().ConfigStore.Delete(gvk.Sidecar, "sc-a", "ns-a", nil))
+	deleteA := model.ConfigKey{Kind: kind.Sidecar, Namespace: "ns-a", Name: "sc-a"}
+	push2 := model.NewPushContext()
+	push2.InitContext(cg.Env(), push1, &model.PushRequest{ConfigsUpdated: sets.New(deleteA)})
+	reqA := &model.PushRequest{Push: push2, ConfigsUpdated: sets.New(deleteA)}
+
+	for _, p := range []*model.Proxy{sidecarA, sidecarB, sidecarRoot, router, waypoint} {
+		server.computeProxyState(p, reqA)
+	}
+	assert.Equal(t, sidecarA.SidecarScope != oldA, true)
+	assert.Equal(t, sidecarA.PrevSidecarScope == oldA, true)
+	assert.Equal(t, sidecarA.SidecarScope.Name, "root-default")
+	_, needsPushA := DefaultProxyNeedsPush(sidecarA, reqA)
+	assert.Equal(t, needsPushA, true)
+
+	assert.Equal(t, sidecarB.SidecarScope == oldB, true)
+	assert.Equal(t, sidecarB.PrevSidecarScope == nil, true)
+	assert.Equal(t, sidecarRoot.SidecarScope == oldRoot, true)
+	assert.Equal(t, router.SidecarScope == oldRouter, true)
+	assert.Equal(t, router.PrevSidecarScope == nil, true)
+	assert.Equal(t, waypoint.SidecarScope == oldWaypoint, true)
+	assert.Equal(t, waypoint.PrevSidecarScope == nil, true)
+
+	// A selector-bearing Sidecar in rootNS resets only proxies in rootNS, not other namespaces.
+	rootSelected := config.Config{
+		Meta: config.Meta{GroupVersionKind: gvk.Sidecar, Namespace: rootNS, Name: "root-selected"},
+		Spec: &networking.Sidecar{
+			WorkloadSelector: &networking.WorkloadSelector{Labels: map[string]string{"app": "foo"}},
+			Egress:           []*networking.IstioEgressListener{{Hosts: []string{"./*"}}},
+		},
+	}
+	_, err := cg.Env().ConfigStore.Create(rootSelected)
+	assert.NoError(t, err)
+	selKey := model.ConfigKey{Kind: kind.Sidecar, Namespace: rootNS, Name: "root-selected"}
+	pushSel := model.NewPushContext()
+	pushSel.InitContext(cg.Env(), push2, &model.PushRequest{ConfigsUpdated: sets.New(selKey)})
+	reqSel := &model.PushRequest{Push: pushSel, ConfigsUpdated: sets.New(selKey)}
+
+	server.computeProxyState(sidecarB, reqSel)
+	server.computeProxyState(sidecarRoot, reqSel)
+	assert.Equal(t, sidecarB.SidecarScope == oldB, true)
+	assert.Equal(t, sidecarB.PrevSidecarScope == nil, true)
+	assert.Equal(t, sidecarRoot.PrevSidecarScope == oldRoot, true)
+
+	// Deleting root-default resets SidecarProxy in ns-b (not Router) and triggers push via PrevSidecarScope.
+	assert.NoError(t, cg.Env().ConfigStore.Delete(gvk.Sidecar, "root-default", rootNS, nil))
+	deleteRoot := model.ConfigKey{Kind: kind.Sidecar, Namespace: rootNS, Name: "root-default"}
+	push3 := model.NewPushContext()
+	push3.InitContext(cg.Env(), pushSel, &model.PushRequest{ConfigsUpdated: sets.New(deleteRoot)})
+	reqRoot := &model.PushRequest{Push: push3, ConfigsUpdated: sets.New(deleteRoot)}
+
+	server.computeProxyState(sidecarB, reqRoot)
+	server.computeProxyState(router, reqRoot)
+	assert.Equal(t, sidecarB.SidecarScope != oldB, true)
+	assert.Equal(t, sidecarB.PrevSidecarScope == oldB, true)
+	_, needsPushB := DefaultProxyNeedsPush(sidecarB, reqRoot)
+	assert.Equal(t, needsPushB, true)
+	assert.Equal(t, router.SidecarScope == oldRouter, true)
+}
+
+func TestWaypointAndEastWestGatewaySkipSidecarUpdates(t *testing.T) {
+	cg := core.NewConfigGenTest(t, core.TestOptions{})
+	push := cg.PushContext()
+
+	waypoint := &model.Proxy{
+		Type:            model.Waypoint,
+		ConfigNamespace: "default",
+		Metadata:        &model.NodeMetadata{},
+	}
+	waypoint.SetSidecarScope(push)
+
+	eastWest := &model.Proxy{
+		Type:            model.Waypoint,
+		ConfigNamespace: "istio-system",
+		Metadata:        &model.NodeMetadata{},
+		Labels: map[string]string{
+			label.GatewayManaged.Name: constants.ManagedGatewayEastWestControllerLabel,
+		},
+	}
+	eastWest.SetSidecarScope(push)
+
+	sidecarKey := model.ConfigKey{Kind: kind.Sidecar, Name: "sc", Namespace: "default"}
+	vsKey := model.ConfigKey{Kind: kind.AuthorizationPolicy, Name: "ap", Namespace: "default"}
+
+	for _, tc := range []struct {
+		name       string
+		proxy      *model.Proxy
+		filterFlag bool
+	}{
+		{name: "waypoint/filter-on", proxy: waypoint, filterFlag: true},
+		{name: "waypoint/filter-off", proxy: waypoint, filterFlag: false},
+		{name: "east-west-gateway", proxy: eastWest, filterFlag: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			test.SetForTest(t, &features.FilterWaypointConfig, tc.filterFlag)
+
+			_, needsPush := DefaultProxyNeedsPush(tc.proxy, &model.PushRequest{
+				Push:           push,
+				ConfigsUpdated: sets.New(sidecarKey),
+			})
+			assert.Equal(t, needsPush, false)
+
+			filtered, needsPush := DefaultProxyNeedsPush(tc.proxy, &model.PushRequest{
+				Push:           push,
+				ConfigsUpdated: sets.New(sidecarKey, vsKey),
+			})
+			assert.Equal(t, needsPush, true)
+			assert.Equal(t, filtered.ConfigsUpdated, sets.New(vsKey))
+
+			_, needsPush = DefaultProxyNeedsPush(tc.proxy, &model.PushRequest{
+				Push:           push,
+				ConfigsUpdated: sets.New(sidecarKey),
+				Forced:         true,
+			})
+			assert.Equal(t, needsPush, true)
+
+			_, needsPush = DefaultProxyNeedsPush(tc.proxy, &model.PushRequest{
+				Push: push,
+			})
+			assert.Equal(t, needsPush, true)
+		})
+	}
+}
+
+// A root default Sidecar deletion picked up by an unrelated push must still reset scopes built from it.
+func TestComputeProxyStateRootSidecarDeletedAfterUnrelatedPush(t *testing.T) {
+	root := config.Config{
+		Meta: config.Meta{GroupVersionKind: gvk.Sidecar, Namespace: "istio-system", Name: "root-default"},
+		Spec: &networking.Sidecar{Egress: []*networking.IstioEgressListener{{Hosts: []string{"./*"}}}},
+	}
+	cg := core.NewConfigGenTest(t, core.TestOptions{Configs: []config.Config{root}})
+	server := &DiscoveryServer{Env: cg.Env()}
+	push0 := cg.PushContext()
+	p := &model.Proxy{
+		Type: model.SidecarProxy, ConfigNamespace: "ns-b", Metadata: &model.NodeMetadata{},
+		XdsNode: &envoycore.Node{}, LastPushContext: push0,
+	}
+	server.computeProxyState(p, nil)
+	assert.Equal(t, p.SidecarScope.Name, "root-default")
+
+	// Delete is visible in the store, but an unrelated EnvoyFilter push rebuilds the index first.
+	assert.NoError(t, cg.Env().ConfigStore.Delete(gvk.Sidecar, "root-default", "istio-system", nil))
+	ef := model.ConfigKey{Kind: kind.EnvoyFilter, Namespace: "ns-x", Name: "ef"}
+	push1 := model.NewPushContext()
+	push1.InitContext(cg.Env(), push0, &model.PushRequest{ConfigsUpdated: sets.New(ef)})
+	server.computeProxyState(p, &model.PushRequest{Push: push1, ConfigsUpdated: sets.New(ef)})
+
+	// Now the delete event is processed.
+	del := model.ConfigKey{Kind: kind.Sidecar, Namespace: "istio-system", Name: "root-default"}
+	push2 := model.NewPushContext()
+	push2.InitContext(cg.Env(), push1, &model.PushRequest{ConfigsUpdated: sets.New(del)})
+	server.computeProxyState(p, &model.PushRequest{Push: push2, ConfigsUpdated: sets.New(del)})
+
+	assert.Equal(t, p.SidecarScope.Name, "default-sidecar")
+}
+
+// Former consumers of a root default Sidecar are pushed when it stops applying to them, but not on later edits.
+func TestComputeProxyStateFormerRootSidecarConsumers(t *testing.T) {
+	root := func(selector string) config.Config {
+		spec := &networking.Sidecar{Egress: []*networking.IstioEgressListener{{Hosts: []string{"./*"}}}}
+		if selector != "" {
+			spec.WorkloadSelector = &networking.WorkloadSelector{Labels: map[string]string{"app": selector}}
+		}
+		return config.Config{Meta: config.Meta{GroupVersionKind: gvk.Sidecar, Namespace: "istio-system", Name: "root"}, Spec: spec}
+	}
+	cg := core.NewConfigGenTest(t, core.TestOptions{Configs: []config.Config{root("")}})
+	server := &DiscoveryServer{Env: cg.Env()}
+	p := &model.Proxy{
+		Type: model.SidecarProxy, ConfigNamespace: "ns-b", Metadata: &model.NodeMetadata{},
+		XdsNode: &envoycore.Node{}, LastPushContext: cg.PushContext(),
+	}
+	server.computeProxyState(p, nil)
+	assert.Equal(t, p.SidecarScope.Name, "root")
+
+	key := model.ConfigKey{Kind: kind.Sidecar, Namespace: "istio-system", Name: "root"}
+	for _, tc := range []struct {
+		selector  string
+		needsPush bool
+	}{
+		{selector: "foo", needsPush: true},
+		{selector: "bar", needsPush: false},
+	} {
+		_, err := cg.Env().ConfigStore.Update(root(tc.selector))
+		assert.NoError(t, err)
+		push := model.NewPushContext()
+		push.InitContext(cg.Env(), p.LastPushContext, &model.PushRequest{ConfigsUpdated: sets.New(key)})
+		req := &model.PushRequest{Push: push, ConfigsUpdated: sets.New(key)}
+		server.computeProxyState(p, req)
+		_, needsPush := DefaultProxyNeedsPush(p, req)
+		assert.Equal(t, needsPush, tc.needsPush)
+		assert.Equal(t, p.SidecarScope.Name, "default-sidecar")
+	}
+}
+
+func TestScopeSidecarUpdatesDisabled(t *testing.T) {
+	test.SetForTest(t, &features.ScopeSidecarUpdates, false)
+	sc := func(ns, name string) config.Config {
+		return config.Config{
+			Meta: config.Meta{GroupVersionKind: gvk.Sidecar, Namespace: ns, Name: name},
+			Spec: &networking.Sidecar{Egress: []*networking.IstioEgressListener{{Hosts: []string{"./*"}}}},
+		}
+	}
+	cg := core.NewConfigGenTest(t, core.TestOptions{Configs: []config.Config{sc("ns-a", "sc-a"), sc("ns-b", "sc-b")}})
+	server := &DiscoveryServer{Env: cg.Env()}
+	push1 := cg.PushContext()
+	p := &model.Proxy{
+		Type: model.SidecarProxy, ConfigNamespace: "ns-b", Metadata: &model.NodeMetadata{},
+		XdsNode: &envoycore.Node{}, LastPushContext: push1,
+	}
+	server.computeProxyState(p, nil)
+	old := p.SidecarScope
+
+	// A Sidecar change in another namespace rebuilds every scope and resets every sidecar proxy.
+	key := model.ConfigKey{Kind: kind.Sidecar, Namespace: "ns-a", Name: "sc-a"}
+	assert.NoError(t, cg.Env().ConfigStore.Delete(gvk.Sidecar, "sc-a", "ns-a", nil))
+	push2 := model.NewPushContext()
+	push2.InitContext(cg.Env(), push1, &model.PushRequest{ConfigsUpdated: sets.New(key)})
+	server.computeProxyState(p, &model.PushRequest{Push: push2, ConfigsUpdated: sets.New(key)})
+	assert.Equal(t, p.SidecarScope != old, true)
+	assert.Equal(t, p.PrevSidecarScope == old, true)
+	assert.Equal(t, p.SidecarScope.Name, "sc-b")
+}
+
+func TestWaypointSkipsPushForUnrelatedDestinationRuleAndVirtualService(t *testing.T) {
+	svc := func(name string) *model.Service {
+		return &model.Service{
+			Hostname:   host.Name(name + ".backend.svc.cluster.local"),
+			Attributes: model.ServiceAttributes{Name: name, Namespace: "backend", ExportTo: sets.New(visibility.Public)},
+		}
+	}
+	attached, unrelated, waypointSvc := svc("attached"), svc("unrelated"), svc("waypoint")
+	rules := func(name string) string {
+		return fmt.Sprintf(`
+apiVersion: networking.istio.io/v1
+kind: DestinationRule
+metadata:
+  name: dr-%[1]s
+  namespace: backend
+spec:
+  host: %[1]s.backend.svc.cluster.local
+  subsets:
+  - name: v1
+    labels:
+      version: v1
+---
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: vs-%[1]s
+  namespace: backend
+spec:
+  hosts: [%[1]s.backend.svc.cluster.local]
+  http:
+  - route:
+    - destination:
+        host: %[1]s.backend.svc.cluster.local
+---
+`, name)
+	}
+	cg := core.NewConfigGenTest(t, core.TestOptions{
+		Services:     []*model.Service{attached, unrelated, waypointSvc},
+		ConfigString: rules("attached") + rules("unrelated"),
+	})
+	env := cg.Env()
+	env.AmbientIndexes = attachedServicesIndex{attached: []*model.ServiceInfo{{
+		Service: &workloadapi.Service{Namespace: "backend", Hostname: attached.Hostname.String()},
+	}}}
+	push := model.NewPushContext()
+	push.InitContext(env, nil, nil)
+
+	proxy := &model.Proxy{
+		Type:             model.Waypoint,
+		ConfigNamespace:  "backend",
+		Metadata:         &model.NodeMetadata{},
+		ServiceTargets:   []model.ServiceTarget{{Service: waypointSvc}},
+		WatchedResources: map[string]*model.WatchedResource{},
+	}
+	proxy.SetSidecarScope(push)
+
+	key := func(k kind.Kind, name string) model.ConfigKey {
+		return model.ConfigKey{Kind: k, Name: name, Namespace: "backend"}
+	}
+	for _, k := range []kind.Kind{kind.DestinationRule, kind.VirtualService} {
+		prefix := map[kind.Kind]string{kind.DestinationRule: "dr-", kind.VirtualService: "vs-"}[k]
+		_, needsPush := DefaultProxyNeedsPush(proxy, &model.PushRequest{
+			Push: push, ConfigsUpdated: sets.New(key(k, prefix+"unrelated")),
+		})
+		assert.Equal(t, needsPush, false, k.String()+" unrelated")
+		_, needsPush = DefaultProxyNeedsPush(proxy, &model.PushRequest{
+			Push: push, ConfigsUpdated: sets.New(key(k, prefix+"attached")),
+		})
+		assert.Equal(t, needsPush, true, k.String()+" attached")
+	}
+
+	filtered, needsPush := DefaultProxyNeedsPush(proxy, &model.PushRequest{
+		Push: push, ConfigsUpdated: sets.New(key(kind.DestinationRule, "dr-unrelated"), key(kind.VirtualService, "vs-attached")),
+	})
+	assert.Equal(t, needsPush, true)
+	assert.Equal(t, filtered.ConfigsUpdated, sets.New(key(kind.VirtualService, "vs-attached")))
+
+	// The scope is only rebuilt for rules of the waypoint's services.
+	ds := &DiscoveryServer{Env: env}
+	for _, k := range []kind.Kind{kind.DestinationRule, kind.VirtualService} {
+		prefix := map[kind.Kind]string{kind.DestinationRule: "dr-", kind.VirtualService: "vs-"}[k]
+		for name, tt := range map[string]struct {
+			key     model.ConfigKey
+			rebuilt bool
+		}{
+			"unrelated": {key(k, prefix+"unrelated"), false},
+			"attached":  {key(k, prefix+"attached"), true},
+			"deleted":   {key(k, prefix+"deleted"), true},
+		} {
+			next := model.NewPushContext()
+			next.InitContext(env, nil, nil)
+			before := proxy.SidecarScope
+			ds.computeProxyState(proxy, &model.PushRequest{Push: next, ConfigsUpdated: sets.New(tt.key)})
+			assert.Equal(t, proxy.SidecarScope != before, tt.rebuilt, k.String()+" "+name)
+		}
+	}
+
+	test.SetForTest(t, &features.FilterWaypointConfig, false)
+	_, needsPush = DefaultProxyNeedsPush(proxy, &model.PushRequest{
+		Push: push, ConfigsUpdated: sets.New(key(kind.DestinationRule, "dr-unrelated")),
+	})
+	assert.Equal(t, needsPush, true)
+	next := model.NewPushContext()
+	next.InitContext(env, nil, nil)
+	before := proxy.SidecarScope
+	ds.computeProxyState(proxy, &model.PushRequest{Push: next, ConfigsUpdated: sets.New(key(kind.DestinationRule, "dr-unrelated"))})
+	assert.Equal(t, proxy.SidecarScope != before, true)
 }

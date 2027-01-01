@@ -75,7 +75,7 @@ func (s *DiscoveryServer) StreamDeltas(stream DeltaDiscoveryStream) error {
 
 	ids, authCluster, err := s.authenticate(ctx)
 	if err != nil {
-		return status.Error(codes.Unauthenticated, err.Error())
+		return authenticationFailure(err)
 	}
 	if ids != nil {
 		deltaLog.Debugf("Authenticated XDS: %v with identity %v", peerAddr, ids)
@@ -535,6 +535,10 @@ func (s *DiscoveryServer) pushDeltaXds(con *Connection, w *model.WatchedResource
 		resp.RemovedResources = deletedRes
 	} else if !logdata.Incremental {
 		// similar to sotw
+		// For RDS, this can list an omitted route still used by a draining listener.
+		// Envoy's plain RDS subscription ignores being named in removed_resources and keeps
+		// its last published route configuration (see RdsRouteConfigSubscription::onConfigUpdate
+		// in envoy/source/common/rds/rds_route_config_subscription.cc).
 		removed := w.ResourceNames.Copy()
 		for _, r := range res {
 			removed.Delete(r.Name)

@@ -359,11 +359,11 @@ func (esc *endpointSliceController) updateEndpointCacheForSlice(hostName host.Na
 
 // updateEndpointCacheForPod rebuilds only slices whose endpoint metadata may depend on pod.
 // Preserve cached endpoints in other slices to avoid rebuilding metadata unrelated to this pod.
-func (esc *endpointSliceController) updateEndpointCacheForPod(svc *model.Service, pod *corev1.Pod) {
+func (esc *endpointSliceController) updateEndpointCacheForPod(name, namespace string, hostName host.Name, pod *corev1.Pod) {
 	refs := newPodRefs(pod)
-	for _, slice := range esc.slices.List(svc.Attributes.Namespace, endpointSliceSelectorForService(svc.Attributes.Name)) {
+	for _, slice := range esc.slices.List(namespace, endpointSliceSelectorForService(name)) {
 		if endpointSliceContainsPods(slice, refs) {
-			esc.updateEndpointCacheForSlice(svc.Hostname, slice)
+			esc.updateEndpointCacheForSlice(hostName, slice)
 		}
 	}
 }
@@ -554,6 +554,13 @@ func (esc *endpointSliceController) pushEDS(hostnames []host.Name, namespace str
 				log.Debugf("Handle EDS endpoint: skip collecting workload entry endpoints, service %s/ has not been populated",
 					hostname)
 			}
+		}
+
+		// An empty update keeps the shard key to avoid full pushes while endpoints flap; for a deleted
+		// Service nothing else would ever remove it.
+		if len(endpoints) == 0 && esc.c.GetService(hostname) == nil {
+			esc.c.opts.XDSUpdater.SvcUpdate(shard, string(hostname), namespace, model.EventDelete)
+			continue
 		}
 
 		esc.c.opts.XDSUpdater.EDSUpdate(shard, string(hostname), namespace, endpoints)

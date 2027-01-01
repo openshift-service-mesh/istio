@@ -47,6 +47,7 @@ import (
 	xdsfilters "istio.io/istio/pilot/pkg/xds/filters"
 	"istio.io/istio/pilot/test/xdstest"
 	config "istio.io/istio/pkg/config"
+	"istio.io/istio/pkg/config/constants"
 	"istio.io/istio/pkg/config/host"
 	"istio.io/istio/pkg/config/mesh"
 	"istio.io/istio/pkg/config/protocol"
@@ -3013,6 +3014,131 @@ func TestGatewayHTTPRouteConfig(t *testing.T) {
 	}
 }
 
+func TestGatewayMissingRDSHandlesDrainAndReconnect(t *testing.T) {
+	const (
+		oldRouteName = "https.443.https.old-gateway.default"
+		newRouteName = "https.443.https.new-gateway.default"
+	)
+
+	newGateway := config.Config{
+		Meta: config.Meta{Name: "new-gateway", Namespace: "default", GroupVersionKind: gvk.Gateway},
+		Spec: &networking.Gateway{
+			Selector: map[string]string{"istio": "ingressgateway"},
+			Servers: []*networking.Server{{
+				Hosts: []string{"example.org"},
+				Port:  &networking.Port{Name: "https", Number: 443, Protocol: "HTTPS"},
+				Tls:   &networking.ServerTLSSettings{Mode: networking.ServerTLSSettings_SIMPLE},
+			}},
+		},
+	}
+	virtualService := config.Config{
+		Meta: config.Meta{Name: "route", Namespace: "default", GroupVersionKind: gvk.VirtualService},
+		Spec: &networking.VirtualService{
+			Hosts:    []string{"example.org"},
+			Gateways: []string{"old-gateway", "new-gateway"},
+			Http: []*networking.HTTPRoute{{
+				Route: []*networking.HTTPRouteDestination{{
+					Destination: &networking.Destination{Host: "example.org", Port: &networking.PortSelector{Number: 80}},
+				}},
+			}},
+		},
+	}
+	cg := NewConfigGenTest(t, TestOptions{
+		Configs: []config.Config{newGateway, virtualService},
+		Services: []*pilot_model.Service{{
+			Hostname:   "example.org",
+			Attributes: pilot_model.ServiceAttributes{Namespace: "default"},
+			Ports:      []*pilot_model.Port{{Name: "http", Protocol: "HTTP", Port: 80}},
+		}},
+	})
+
+	// The old filter chain still subscribes to oldRouteName while it drains. The new server
+	// owns the SNI and has a distinct RDS name because the VirtualService binds both Gateways.
+	routes, _ := cg.ConfigGen.BuildHTTPRoutes(cg.SetupProxy(&proxyGateway), &pilot_model.PushRequest{
+		Push:   cg.PushContext(),
+		Reason: pilot_model.NewReasonStats(pilot_model.ConfigUpdate),
+	}, []string{oldRouteName, newRouteName})
+
+	got := sets.New[string]()
+	for _, r := range routes {
+		got.Insert(r.Name)
+	}
+	if !got.Equals(sets.New(newRouteName)) {
+		t.Fatalf("got RDS resources %v, want only %q; sending an empty old route causes draining connections to return 404", got, newRouteName)
+	}
+
+	// If Envoy reconnects after the Gateway was removed, it has no prior RDS response or nonce.
+	// Respond with an explicit empty resource rather than skipping the request and leaving Envoy
+	// stuck waiting forever.
+	routes, _ = cg.ConfigGen.BuildHTTPRoutes(cg.SetupProxy(&proxyGateway), &pilot_model.PushRequest{
+		Push:   cg.PushContext(),
+		Reason: pilot_model.NewReasonStats(pilot_model.ProxyRequest),
+	}, []string{oldRouteName})
+	if len(routes) != 1 || routes[0].Name != oldRouteName {
+		t.Fatalf("got RDS resources %v, want an empty response for %q after reconnect", routes, oldRouteName)
+	}
+	emptyRoute := &route.RouteConfiguration{}
+	if err := routes[0].Resource.UnmarshalTo(emptyRoute); err != nil {
+		t.Fatalf("unmarshal reconnect route: %v", err)
+	}
+	if len(emptyRoute.VirtualHosts) != 0 {
+		t.Fatalf("got %d virtual hosts after reconnect, want an empty route configuration", len(emptyRoute.VirtualHosts))
+	}
+
+	t.Run("last gateway removed", func(t *testing.T) {
+		cg := NewConfigGenTest(t, TestOptions{})
+		proxy := cg.SetupProxy(&proxyGateway)
+		for _, reason := range []pilot_model.TriggerReason{pilot_model.ConfigUpdate, pilot_model.ProxyRequest} {
+			routes, _ := cg.ConfigGen.BuildHTTPRoutes(proxy, &pilot_model.PushRequest{
+				Push: cg.PushContext(), Reason: pilot_model.NewReasonStats(reason),
+			}, []string{oldRouteName})
+			if reason == pilot_model.ConfigUpdate && len(routes) != 0 {
+				t.Fatalf("config push returned %v, want no update while the last Gateway drains", routes)
+			}
+			if reason == pilot_model.ProxyRequest && (len(routes) != 1 || routes[0].Name != oldRouteName) {
+				t.Fatalf("proxy request returned %v, want a response for %s", routes, oldRouteName)
+			}
+		}
+	})
+
+	t.Run("custom RDS name alongside a Gateway route", func(t *testing.T) {
+		cg := NewConfigGenTest(t, TestOptions{
+			Configs: []config.Config{newGateway, virtualService},
+			ConfigString: `
+apiVersion: networking.istio.io/v1alpha3
+kind: EnvoyFilter
+metadata:
+  name: custom-rds
+  namespace: not-default
+spec:
+  configPatches:
+  - applyTo: VIRTUAL_HOST
+    match:
+      context: GATEWAY
+      routeConfiguration:
+        name: custom-rds
+    patch:
+      operation: ADD
+      value:
+        name: custom-host
+        domains: ["example.org"]
+`,
+		})
+		for _, reason := range []pilot_model.TriggerReason{pilot_model.ConfigUpdate, pilot_model.ProxyRequest} {
+			routes, _ := cg.ConfigGen.BuildHTTPRoutes(cg.SetupProxy(&proxyGateway), &pilot_model.PushRequest{
+				Push: cg.PushContext(), Reason: pilot_model.NewReasonStats(reason),
+			}, []string{newRouteName, "custom-rds", oldRouteName})
+			got := sets.New[string]()
+			for _, r := range routes {
+				got.Insert(r.Name)
+			}
+			if !got.Equals(sets.New(newRouteName, "custom-rds")) {
+				t.Fatalf("%v returned routes %v, want %q and custom-rds", reason, got, newRouteName)
+			}
+		}
+	})
+}
+
 func TestBuildGatewayListeners(t *testing.T) {
 	cases := []struct {
 		name              string
@@ -4895,6 +5021,248 @@ func TestBuildGatewayListenersFilters(t *testing.T) {
 			listenertest.VerifyListeners(t, builder.gatewayListeners, listenertest.ListenersTest{
 				Listener: tt.expectedListener,
 			})
+		})
+	}
+}
+
+func TestGatewayTLSRouteFilterChains(t *testing.T) {
+	type routeConfig struct {
+		name    string
+		host    string
+		sni     []string
+		backend string
+		tcp     bool
+		legacy  bool
+	}
+	cases := []struct {
+		name       string
+		serverHost string
+		tlsMode    *networking.ServerTLSSettings
+		routes     []routeConfig
+		want       map[string]string
+	}{
+		{
+			name:       "terminate multiple routes",
+			serverHost: "*.example.com",
+			tlsMode:    &networking.ServerTLSSettings{Mode: networking.ServerTLSSettings_SIMPLE, CredentialName: "test"},
+			routes: []routeConfig{
+				{name: "first", host: "first.example.com", sni: []string{"first.example.com"}, backend: "first"},
+				{name: "second", host: "second.example.com", sni: []string{"second.example.com"}, backend: "second"},
+			},
+			want: map[string]string{"first.example.com": "first", "second.example.com": "second"},
+		},
+		{
+			name:       "terminate wildcard and exact routes",
+			serverHost: "*",
+			tlsMode:    &networking.ServerTLSSettings{Mode: networking.ServerTLSSettings_SIMPLE, CredentialName: "test"},
+			routes: []routeConfig{
+				{name: "wildcard", host: "*.example.com", sni: []string{"*.example.com"}, backend: "wildcard"},
+				{name: "exact", host: "first.example.com", sni: []string{"first.example.com"}, backend: "exact"},
+			},
+			want: map[string]string{"*.example.com": "wildcard", "first.example.com": "exact"},
+		},
+		{
+			name:       "terminate route with multiple hostnames",
+			serverHost: "*.example.com",
+			tlsMode:    &networking.ServerTLSSettings{Mode: networking.ServerTLSSettings_SIMPLE, CredentialName: "test"},
+			// The Gateway API controller creates a VirtualService per hostname, each retaining all SNI matches.
+			routes: []routeConfig{
+				{name: "route-0", host: "first.example.com", sni: []string{"first.example.com", "second.example.com"}, backend: "shared"},
+				{name: "route-1", host: "second.example.com", sni: []string{"first.example.com", "second.example.com"}, backend: "shared"},
+			},
+			want: map[string]string{"first.example.com": "shared", "second.example.com": "shared"},
+		},
+		{
+			name:       "terminate route with wildcard and exact hostnames",
+			serverHost: "*.example.com",
+			tlsMode:    &networking.ServerTLSSettings{Mode: networking.ServerTLSSettings_SIMPLE, CredentialName: "test"},
+			routes: []routeConfig{
+				{name: "route-0", host: "*.example.com", sni: []string{"*.example.com", "first.example.com"}, backend: "shared"},
+				{name: "route-1", host: "first.example.com", sni: []string{"*.example.com", "first.example.com"}, backend: "shared"},
+			},
+			want: map[string]string{"*.example.com": "shared", "first.example.com": "shared"},
+		},
+		{
+			name:       "terminate overlapping route hostnames",
+			serverHost: "*.example.com",
+			tlsMode:    &networking.ServerTLSSettings{Mode: networking.ServerTLSSettings_SIMPLE, CredentialName: "test"},
+			routes: []routeConfig{
+				{name: "first", host: "first.example.com", sni: []string{"first.example.com"}, backend: "first"},
+				{name: "second-0", host: "first.example.com", sni: []string{"first.example.com", "second.example.com"}, backend: "second"},
+				{name: "second-1", host: "second.example.com", sni: []string{"first.example.com", "second.example.com"}, backend: "second"},
+			},
+			want: map[string]string{"first.example.com": "first", "second.example.com": "second"},
+		},
+		{
+			name:       "mutual termination",
+			serverHost: "*.example.com",
+			tlsMode:    &networking.ServerTLSSettings{Mode: networking.ServerTLSSettings_ISTIO_MUTUAL},
+			routes: []routeConfig{
+				{name: "first", host: "first.example.com", sni: []string{"first.example.com"}, backend: "first"},
+				{name: "second", host: "second.example.com", sni: []string{"second.example.com"}, backend: "second"},
+			},
+			want: map[string]string{"first.example.com": "first", "second.example.com": "second"},
+		},
+		{
+			name:       "passthrough multiple routes",
+			serverHost: "*.example.com",
+			tlsMode:    &networking.ServerTLSSettings{Mode: networking.ServerTLSSettings_PASSTHROUGH},
+			routes: []routeConfig{
+				{name: "first", host: "first.example.com", sni: []string{"first.example.com"}, backend: "first"},
+				{name: "second", host: "second.example.com", sni: []string{"second.example.com"}, backend: "second"},
+			},
+			want: map[string]string{"first.example.com": "first", "second.example.com": "second"},
+		},
+		{
+			name:       "passthrough repeated multi-host route",
+			serverHost: "*.example.com",
+			tlsMode:    &networking.ServerTLSSettings{Mode: networking.ServerTLSSettings_PASSTHROUGH},
+			routes: []routeConfig{
+				{name: "route-0", host: "first.example.com", sni: []string{"first.example.com", "second.example.com"}, backend: "shared"},
+				{name: "route-1", host: "second.example.com", sni: []string{"first.example.com", "second.example.com"}, backend: "shared"},
+			},
+			want: map[string]string{"first.example.com": "shared", "second.example.com": "shared"},
+		},
+		{
+			name:       "terminate TCP route",
+			serverHost: "*.example.com",
+			tlsMode:    &networking.ServerTLSSettings{Mode: networking.ServerTLSSettings_SIMPLE, CredentialName: "test"},
+			routes:     []routeConfig{{name: "tcp", host: "first.example.com", backend: "tcp", tcp: true}},
+			want:       map[string]string{"*.example.com": "tcp"},
+		},
+		{
+			name:       "plaintext TCP route",
+			serverHost: "*",
+			routes:     []routeConfig{{name: "tcp", host: "*", backend: "tcp", tcp: true}},
+			want:       map[string]string{"*": "tcp"},
+		},
+		{
+			name:       "terminate TLS route before TCP fallback",
+			serverHost: "*.example.com",
+			tlsMode:    &networking.ServerTLSSettings{Mode: networking.ServerTLSSettings_SIMPLE, CredentialName: "test"},
+			routes: []routeConfig{
+				{name: "tls", host: "first.example.com", sni: []string{"first.example.com"}, backend: "first"},
+				{name: "tcp", host: "*.example.com", backend: "fallback", tcp: true},
+			},
+			want: map[string]string{"first.example.com": "first", "*.example.com": "fallback"},
+		},
+		{
+			name:       "terminate TCP fallback before TLS route",
+			serverHost: "*.example.com",
+			tlsMode:    &networking.ServerTLSSettings{Mode: networking.ServerTLSSettings_SIMPLE, CredentialName: "test"},
+			routes: []routeConfig{
+				{name: "tcp", host: "*.example.com", backend: "fallback", tcp: true},
+				{name: "tls", host: "first.example.com", sni: []string{"first.example.com"}, backend: "first"},
+			},
+			want: map[string]string{"first.example.com": "first", "*.example.com": "fallback"},
+		},
+		{
+			name:       "terminate TLS route covers TCP fallback hostname",
+			serverHost: "*.example.com",
+			tlsMode:    &networking.ServerTLSSettings{Mode: networking.ServerTLSSettings_SIMPLE, CredentialName: "test"},
+			routes: []routeConfig{
+				{name: "tls", host: "*.example.com", sni: []string{"*.example.com"}, backend: "first"},
+				{name: "tcp", host: "*.example.com", backend: "fallback", tcp: true},
+			},
+			want: map[string]string{"*.example.com": "first"},
+		},
+		{
+			name:       "terminate TLS route with TCP catchall",
+			serverHost: "*",
+			tlsMode:    &networking.ServerTLSSettings{Mode: networking.ServerTLSSettings_SIMPLE, CredentialName: "test"},
+			routes: []routeConfig{
+				{name: "tcp", host: "*", backend: "fallback", tcp: true},
+				{name: "tls", host: "first.example.com", sni: []string{"first.example.com"}, backend: "first"},
+			},
+			want: map[string]string{"first.example.com": "first", "*": "fallback"},
+		},
+		{
+			name:       "terminate TLS route covers TCP catchall",
+			serverHost: "*",
+			tlsMode:    &networking.ServerTLSSettings{Mode: networking.ServerTLSSettings_SIMPLE, CredentialName: "test"},
+			routes: []routeConfig{
+				{name: "tcp", host: "*", backend: "fallback", tcp: true},
+				{name: "tls", host: "*", sni: []string{"*"}, backend: "first"},
+			},
+			want: map[string]string{"*": "first"},
+		},
+		{
+			name:       "legacy TLS VirtualService does not attach to terminating listener",
+			serverHost: "*.example.com",
+			tlsMode:    &networking.ServerTLSSettings{Mode: networking.ServerTLSSettings_SIMPLE, CredentialName: "test"},
+			routes:     []routeConfig{{name: "legacy", host: "first.example.com", sni: []string{"first.example.com"}, backend: "legacy", legacy: true}},
+			want:       map[string]string{},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			serverProtocol := "TLS"
+			if tc.tlsMode == nil {
+				serverProtocol = "TCP"
+			}
+			configs := []config.Config{{
+				Meta: config.Meta{Name: "gateway", Namespace: "testns", GroupVersionKind: gvk.Gateway},
+				Spec: &networking.Gateway{Servers: []*networking.Server{{
+					Port:  &networking.Port{Name: "tls", Number: 9443, Protocol: serverProtocol},
+					Hosts: []string{tc.serverHost},
+					Tls:   tc.tlsMode,
+				}}},
+			}}
+			for i, r := range tc.routes {
+				vs := &networking.VirtualService{Hosts: []string{r.host}, Gateways: []string{"testns/gateway"}}
+				dest := []*networking.RouteDestination{{Destination: &networking.Destination{
+					Host: r.backend + ".example.com", Port: &networking.PortSelector{Number: 8080},
+				}}}
+				parentKind := "TLSRoute/"
+				if r.tcp {
+					parentKind = "TCPRoute/"
+					vs.Tcp = []*networking.TCPRoute{{Route: dest}}
+				} else {
+					vs.Tls = []*networking.TLSRoute{{Match: []*networking.TLSMatchAttributes{{SniHosts: r.sni}}, Route: dest}}
+				}
+				annotations := map[string]string{constants.InternalParentNames: parentKind + r.name + ".testns"}
+				if r.legacy {
+					annotations = nil
+				}
+				configs = append(configs, config.Config{
+					Meta: config.Meta{
+						Name: r.name, Namespace: "testns", GroupVersionKind: gvk.VirtualService,
+						Annotations: annotations, CreationTimestamp: time.Unix(int64(i), 0),
+					},
+					Spec: vs,
+				})
+			}
+			cg := NewConfigGenTest(t, TestOptions{Configs: configs})
+			proxy := cg.SetupProxy(&proxyGateway)
+			builder := cg.ConfigGen.buildGatewayListeners(NewListenerBuilder(proxy, cg.PushContext()))
+			xdstest.ValidateListeners(t, builder.gatewayListeners)
+			got := map[string]string{}
+			for _, l := range builder.gatewayListeners {
+				for _, fc := range l.FilterChains {
+					wantTLS := tc.tlsMode != nil && tc.tlsMode.Mode != networking.ServerTLSSettings_PASSTHROUGH
+					assert.Equal(t, fc.TransportSocket != nil, wantTLS, "downstream TLS termination")
+					tcp := xdstest.ExtractTCPProxy(t, fc)
+					sni := fc.GetFilterChainMatch().GetServerNames()
+					// Each generated VirtualService contributes only its own hostname.
+					if wantTLS && len(sni) > 1 {
+						t.Errorf("expected at most one SNI host per terminating filter chain, got %v", sni)
+					}
+					if len(sni) == 0 {
+						sni = []string{"*"}
+					}
+					for _, h := range sni {
+						if _, exists := got[h]; exists {
+							t.Fatalf("duplicate filter chain for SNI %q", h)
+						}
+						got[h] = tcp.GetCluster()
+					}
+				}
+			}
+			want := map[string]string{}
+			for h, backend := range tc.want {
+				want[h] = "outbound|8080||" + backend + ".example.com"
+			}
+			assert.Equal(t, got, want)
 		})
 	}
 }

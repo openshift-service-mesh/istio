@@ -50,6 +50,7 @@ import (
 	"istio.io/istio/pkg/config/host"
 	"istio.io/istio/pkg/config/schema/gvk"
 	"istio.io/istio/pkg/config/schema/gvr"
+	"istio.io/istio/pkg/config/visibility"
 	"istio.io/istio/pkg/kube"
 	"istio.io/istio/pkg/kube/controllers"
 	"istio.io/istio/pkg/kube/kclient/clienttest"
@@ -264,6 +265,22 @@ var services = []*model.Service{
 		},
 		Ports:    ports,
 		Hostname: "google.com",
+	},
+	{
+		Attributes: model.ServiceAttributes{
+			Namespace: "apple",
+			ExportTo:  sets.New(visibility.Public),
+		},
+		Ports:    ports,
+		Hostname: "exported.example.com",
+	},
+	{
+		Attributes: model.ServiceAttributes{
+			Namespace: "apple",
+			ExportTo:  sets.New(visibility.Private),
+		},
+		Ports:    ports,
+		Hostname: "private.example.com",
 	},
 	{
 		Attributes: model.ServiceAttributes{
@@ -757,6 +774,7 @@ func TestConvertResources(t *testing.T) {
 		{name: "multi-gateway"},
 		{name: "delegated"},
 		{name: "route-binding"},
+		{name: "gateway-allowedroutes-missing-selector"},
 		{name: "reference-policy-tls"},
 		{
 			name: "reference-policy-service",
@@ -1964,6 +1982,27 @@ func TestGRPCRouteMatchRegex(t *testing.T) {
 			},
 		},
 		{
+			name: "empty service and method",
+			match: k8s.GRPCRouteMatch{
+				Method: &k8s.GRPCMethodMatch{Type: ptr.Of(k8s.GRPCMethodMatchRegularExpression), Service: ptr.Of(""), Method: ptr.Of("")},
+			},
+			wantErr: true,
+		},
+		{
+			name: "empty service and omitted method",
+			match: k8s.GRPCRouteMatch{
+				Method: &k8s.GRPCMethodMatch{Type: ptr.Of(k8s.GRPCMethodMatchRegularExpression), Service: ptr.Of("")},
+			},
+			wantErr: true,
+		},
+		{
+			name: "omitted service and empty method",
+			match: k8s.GRPCRouteMatch{
+				Method: &k8s.GRPCMethodMatch{Type: ptr.Of(k8s.GRPCMethodMatchRegularExpression), Method: ptr.Of("")},
+			},
+			wantErr: true,
+		},
+		{
 			name: "invalid method regex",
 			match: k8s.GRPCRouteMatch{
 				Method: &k8s.GRPCMethodMatch{Type: ptr.Of(k8s.GRPCMethodMatchRegularExpression), Method: ptr.Of("Get(")},
@@ -2381,6 +2420,111 @@ func TestInferencePoolExtraConfigs(t *testing.T) {
 			}
 			got, _ := vs.Extra[constants.ConfigExtraPerRouteRuleInferencePoolConfigs].(map[string]gatewaykube.InferencePoolRouteRuleConfig)
 			assert.Equal(t, got, tt.expect)
+		})
+	}
+}
+
+func TestBuildHostnameMatch(t *testing.T) {
+	namespaces := krt.NewStaticCollection(nil, []*corev1.Namespace{
+		{ObjectMeta: metav1.ObjectMeta{Name: "default"}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "allowed", Labels: map[string]string{"shared-gateway-access": "true"}}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "attacker"}},
+	})
+	cases := []struct {
+		name     string
+		listener k8s.Listener
+		want     []string
+	}{
+		{
+			name:     "unset defaults to same namespace",
+			listener: k8s.Listener{Hostname: ptr.Of(k8s.Hostname("example.com"))},
+			want:     []string{"default/example.com"},
+		},
+		{
+			name: "from all",
+			listener: k8s.Listener{
+				Hostname: ptr.Of(k8s.Hostname("example.com")),
+				AllowedRoutes: &k8s.AllowedRoutes{Namespaces: &k8s.RouteNamespaces{
+					From: ptr.Of(k8s.NamespacesFromAll),
+				}},
+			},
+			want: []string{"*/example.com"},
+		},
+		{
+			name: "from selector",
+			listener: k8s.Listener{
+				Hostname: ptr.Of(k8s.Hostname("example.com")),
+				AllowedRoutes: &k8s.AllowedRoutes{Namespaces: &k8s.RouteNamespaces{
+					From: ptr.Of(k8s.NamespacesFromSelector),
+					Selector: &metav1.LabelSelector{
+						MatchLabels: map[string]string{"shared-gateway-access": "true"},
+					},
+				}},
+			},
+			want: []string{"allowed/example.com"},
+		},
+		{
+			name: "from selector with an empty selector matches every namespace",
+			listener: k8s.Listener{
+				Hostname: ptr.Of(k8s.Hostname("example.com")),
+				AllowedRoutes: &k8s.AllowedRoutes{Namespaces: &k8s.RouteNamespaces{
+					From:     ptr.Of(k8s.NamespacesFromSelector),
+					Selector: &metav1.LabelSelector{},
+				}},
+			},
+			want: []string{"allowed/example.com", "attacker/example.com", "default/example.com"},
+		},
+		{
+			name: "from selector with no selector matches no namespace",
+			listener: k8s.Listener{
+				Hostname: ptr.Of(k8s.Hostname("example.com")),
+				AllowedRoutes: &k8s.AllowedRoutes{Namespaces: &k8s.RouteNamespaces{
+					From: ptr.Of(k8s.NamespacesFromSelector),
+				}},
+			},
+			want: []string{"~/example.com"},
+		},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			got := buildHostnameMatch(krt.TestingDummyContext{}, "default", namespaces, tt.listener)
+			assert.Equal(t, got, tt.want)
+		})
+	}
+}
+
+func TestGRPCRouteRegexPaths(t *testing.T) {
+	for _, tt := range []struct {
+		name            string
+		service, method *string
+		path            string
+		want            bool
+	}{
+		{"first method", nil, ptr.Of("Get|List"), "/Catalog/Get", true},
+		{"second method", nil, ptr.Of("Get|List"), "/Catalog/List", true},
+		{"other method", nil, ptr.Of("Get|List"), "/Catalog/Delete", false},
+		{"service alternatives", ptr.Of("Catalog|Inventory"), nil, "/Catalog/Get", true},
+		{"both alternatives", ptr.Of("Catalog|Inventory"), ptr.Of("Get|List"), "/Inventory/List", true},
+		{"other service", ptr.Of("Catalog|Inventory"), ptr.Of("Get|List"), "/Other/Get", false},
+		{"empty service", ptr.Of(""), ptr.Of("Get"), "/Catalog/Get", true},
+		{"empty method", ptr.Of("Catalog"), ptr.Of(""), "/Catalog/List", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			uri, err := createGRPCURIMatch(k8s.GRPCRouteMatch{
+				Method: &k8s.GRPCMethodMatch{
+					Type:    ptr.Of(k8s.GRPCMethodMatchRegularExpression),
+					Service: tt.service,
+					Method:  tt.method,
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Envoy matches the entire request path.
+			re := regexp.MustCompile("^(?:" + uri.GetRegex() + ")$")
+			if got := re.MatchString(tt.path); got != tt.want {
+				t.Errorf("path %q matched by %q: got %v, want %v", tt.path, uri.GetRegex(), got, tt.want)
+			}
 		})
 	}
 }

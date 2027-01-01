@@ -254,7 +254,8 @@ func (configgen *ConfigGeneratorImpl) deltaFromDestinationRules(
 
 // deltaFromSidecarScopeDiff diffs the services visible through the previous and current SidecarScope.
 // It returns the services that need their clusters built, and the hostnames whose watched clusters
-// need reconciliation because the service is no longer visible or now resolves to another namespace.
+// need reconciliation because the service is no longer visible, now resolves to another namespace,
+// or exposes a different set of ports.
 func deltaFromSidecarScopeDiff(proxy *model.Proxy) ([]*model.Service, []host.Name) {
 	var built []*model.Service
 	var reconciled []host.Name
@@ -265,6 +266,12 @@ func deltaFromSidecarScopeDiff(proxy *model.Proxy) ([]*model.Service, []host.Nam
 		if !found {
 			built = append(built, svc)
 		} else if prevSvc.Attributes.Namespace != svc.Attributes.Namespace {
+			built = append(built, svc)
+			reconciled = append(reconciled, hostname)
+		} else if !prevSvc.Ports.EqualsIgnoringTargetPorts(svc.Ports) {
+			// The service stays visible, but a Sidecar egress port filter or a VirtualService destination
+			// changed which of its ports are exposed. Rebuild its clusters and reconcile the watched ones
+			// so clusters (including subsets) for ports that are no longer exposed are removed.
 			built = append(built, svc)
 			reconciled = append(reconciled, hostname)
 		}
@@ -385,8 +392,8 @@ func (configgen *ConfigGeneratorImpl) buildClusters(proxy *model.Proxy, req *mod
 		if proxy.Type == model.Router && proxy.MergedGateway != nil && proxy.MergedGateway.ContainsAutoPassthroughGateways {
 			clusters = append(clusters, configgen.buildOutboundSniDnatClusters(proxy, req, patcher)...)
 		}
-		// Does not depend on the routes. Gateway changes rebuild all clusters, so they add or remove it. A gateway
-		// Service port change can leave an unused one until the next full push.
+		// Does not depend on the routes. Gateway changes that toggle an ISTIO_MUTUAL server rebuild all clusters,
+		// so they add or remove it. A gateway Service port change can leave an unused one until the next full push.
 		if features.EnableWildcardHostServiceEntriesForTLS && proxy.Type == model.Router && proxy.MergedGateway != nil &&
 			proxy.MergedGateway.ContainsIstioMutualTLSGatewayServer {
 			clusters = append(clusters, buildGatewayWildcardTLSInternalCluster())
@@ -577,10 +584,18 @@ func (configgen *ConfigGeneratorImpl) buildOutboundClusters(cb *ClusterBuilder, 
 
 			// create default cluster
 			discoveryType := convertResolution(cb.proxyType, service)
+			headlessHBONE := false
+			if discoveryType == cluster.Cluster_ORIGINAL_DST {
+				if headlessHBONE = cb.useHeadlessHBONE(service, port); headlessHBONE {
+					discoveryType = cluster.Cluster_STATIC
+					lbEndpoints = headlessHBONEEndpoints()
+				}
+			}
 			defaultCluster := cb.buildCluster(clusterKey.clusterName, discoveryType, lbEndpoints, model.TrafficDirectionOutbound, port, service, nil, "")
 			if defaultCluster == nil {
 				continue
 			}
+			defaultCluster.headlessHBONE = headlessHBONE
 			defaultCluster.dnsWrappedLocalityLbEndpoints = dnsWrappedLocalityLbEndpoints
 
 			// if the service uses persistent sessions, override status allows
@@ -995,6 +1010,12 @@ type buildClusterOpts struct {
 	isDrWithSelector          bool
 	credentialSocketExist     bool
 	fileCredentialSocketExist bool
+	// gatewayClientCredential is the client credential used in mTLS
+	// authentication with an upstream backend. Used only when there is a backend
+	// policy that already establishes server-only TLS.
+	gatewayClientCredential string
+	// Set during Gateway TLS composition to disable the implicit CA lookup from CredentialName.
+	credentialNameForClientOnly bool
 }
 
 func applyTCPKeepalive(mesh *meshconfig.MeshConfig, c *cluster.Cluster, tcp *networking.ConnectionPoolSettings_TCPSettings) {

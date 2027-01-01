@@ -93,16 +93,34 @@ func (configgen *ConfigGeneratorImpl) BuildHTTPRoutes(
 			routeConfigurations = append(routeConfigurations, rc)
 		}
 	case model.Router:
+		var emptyResources model.Resources
 		for _, routeName := range routeNames {
 			rc := configgen.buildGatewayHTTPRouteConfig(node, req.Push, routeName)
-			if rc != nil {
-				rc = envoyfilter.ApplyRouteConfigurationPatches(networking.EnvoyFilter_GATEWAY, node, efw, rc)
-				resource := &discovery.Resource{
-					Name:     routeName,
-					Resource: protoconv.MessageToAny(rc),
+			missing := rc == nil
+			if missing {
+				rc = &route.RouteConfiguration{
+					Name:             routeName,
+					ValidateClusters: proto.BoolFalse,
 				}
-				routeConfigurations = append(routeConfigurations, resource)
 			}
+			// EnvoyFilters can supply virtual hosts for a custom listener's RDS name,
+			// even when no Gateway server owns that name.
+			rc = envoyfilter.ApplyRouteConfigurationPatches(networking.EnvoyFilter_GATEWAY, node, efw, rc)
+			if !missing || len(rc.VirtualHosts) > 0 {
+				routeConfigurations = append(routeConfigurations, &discovery.Resource{
+					Name: routeName, Resource: protoconv.MessageToAny(rc),
+				})
+			} else if req.IsRequest() {
+				emptyResources = append(emptyResources, &discovery.Resource{
+					Name: routeName, Resource: protoconv.MessageToAny(rc),
+				})
+			}
+		}
+		// Omit stale routes on pushes so draining listeners retain their last config.
+		// If a proxy request would otherwise get no response, send the empty resources
+		// so Istiod sends a nonce and Envoy can make progress after reconnect (#39916).
+		if len(routeConfigurations) == 0 {
+			routeConfigurations = emptyResources
 		}
 	}
 	if !features.EnableRDSCaching {
@@ -269,8 +287,8 @@ func affectedGatewayRouteNames(node *model.Proxy, cfgs sets.Set[model.ConfigKey]
 		if !ok {
 			// The gateway(s) that used to serve this route may have just been removed or
 			// retargeted; we have no history to bound the impact (PrevMergedGateway does not
-			// track ServersByRouteName), so conservatively rebuild it. This matches
-			// buildGatewayHTTPRouteConfig's own fallback to an empty route in this situation.
+			// track ServersByRouteName), so conservatively process it. The route generator skips
+			// stale route names, preserving Envoy's last valid routes while the listener drains.
 			affected.Insert(routeName)
 			continue
 		}
@@ -322,6 +340,7 @@ func buildSidecarInboundHTTPRouteConfig(svc *model.Service, lb *ListenerBuilder,
 		// the inbound route of a Waypoint is more like the outbound route
 		defaultRoute = istio_route.BuildDefaultHTTPOutboundRoute(cc.clusterName, traceOperation, lb.push.Mesh)
 		responseBodySize = istio_route.DefaultMaxDirectResponseBodySizeBytes
+		istio_route.ApplyDynamicDNSTargetPort(lb.push, defaultRoute, svc, cc.port.Port)
 		// When a DestinationRule configures consistentHash, the cluster gets lb_policy: RING_HASH
 		// but the route needs a matching hash_policy for Envoy to actually use it. Without this,
 		// Envoy falls back to random selection and sticky sessions are broken.
@@ -330,7 +349,9 @@ func buildSidecarInboundHTTPRouteConfig(svc *model.Service, lb *ListenerBuilder,
 		if svc != nil {
 			if drCfg := lb.node.SidecarScope.DestinationRuleConfig(model.TrafficDirectionInbound, lb.node, svc.Hostname); drCfg != nil {
 				if dr, ok := drCfg.Spec.(*networking.DestinationRule); ok {
-					if ch := dr.GetTrafficPolicy().GetLoadBalancer().GetConsistentHash(); ch != nil {
+					// Merge port-level settings the same way CDS does when picking the cluster's lb policy.
+					policy, _ := util.GetPortLevelTrafficPolicy(dr.GetTrafficPolicy(), cc.port.ServicePort)
+					if ch := policy.GetLoadBalancer().GetConsistentHash(); ch != nil {
 						if hp := istio_route.ConsistentHashToHashPolicy(ch); hp != nil {
 							defaultRoute.GetRoute().HashPolicy = []*route.RouteAction_HashPolicy{hp}
 						}
@@ -344,7 +365,7 @@ func buildSidecarInboundHTTPRouteConfig(svc *model.Service, lb *ListenerBuilder,
 
 	inboundVHost := &route.VirtualHost{
 		Name:    inboundVirtualHostPrefix + strconv.Itoa(cc.port.Port), // Format: "inbound|http|%d"
-		Domains: buildRouteVHostDomains(svc),
+		Domains: buildRouteVHostDomains(svc, cc.port.Port),
 		Routes:  []*route.Route{defaultRoute},
 	}
 
@@ -587,7 +608,7 @@ func BuildSidecarOutboundVirtualHosts(node *model.Proxy, push *model.PushContext
 			DNSDomain:       node.DNSDomain,
 			DNSCapture:      bool(node.Metadata.DNSCapture),
 			DNSAutoAllocate: bool(node.Metadata.DNSAutoAllocate),
-			AllowAny:        util.IsAllowAnyOutbound(node) || util.IsAllowAnyDynamicDNSOutbound(node),
+			CatchAllCluster: catchAllCluster(node),
 			ListenerPort:    listenerPort,
 			Services:        services,
 			VirtualServices: virtualServices,
@@ -595,7 +616,8 @@ func BuildSidecarOutboundVirtualHosts(node *model.Proxy, push *model.PushContext
 		}
 		// Compute a conservative dependency set before building route protos. This lets a cache hit
 		// skip VirtualHost and Route construction entirely.
-		routeCache.DestinationRules = istio_route.DestinationRuleDependencies(push, node, virtualServices, services)
+		routeCache.DestinationServices, routeCache.DestinationRules = istio_route.CacheDependencies(
+			push, node, virtualServices, services, servicesByName)
 		if resource := xdsCache.Get(routeCache); resource != nil && !features.EnableUnsafeAssertions {
 			return nil, resource, routeCache
 		}
@@ -991,6 +1013,23 @@ func getUniqueAndSharedDNSDomain(fqdnHostname, proxyDomain string) (partsUnique 
 	return partsUnique, partsShared
 }
 
+// catchAllCluster returns the cluster that receives HTTP traffic to unknown destinations.
+func catchAllCluster(node *model.Proxy) string {
+	switch {
+	case util.IsAllowAnyDynamicDNSOutbound(node):
+		return util.AllowAnyDynamicDNSCluster
+	case util.IsAllowAnyOutbound(node):
+		if egressProxy := node.SidecarScope.OutboundTrafficPolicy.EgressProxy; egressProxy != nil {
+			// user has provided an explicit destination for all the unknown traffic.
+			// build a cluster out of this destination
+			return istio_route.GetDestinationCluster(egressProxy, nil, 0)
+		}
+		return util.PassthroughCluster
+	default:
+		return util.BlackHoleCluster
+	}
+}
+
 func buildCatchAllVirtualHost(node *model.Proxy, includeRequestAttemptCount bool, appendXForwardedHost bool) *route.VirtualHost {
 	if util.IsAllowAnyDynamicDNSOutbound(node) {
 		notimeout := durationpb.New(0)
@@ -1018,19 +1057,9 @@ func buildCatchAllVirtualHost(node *model.Proxy, includeRequestAttemptCount bool
 	}
 
 	if util.IsAllowAnyOutbound(node) {
-		egressCluster := util.PassthroughCluster
 		notimeout := durationpb.New(0)
-
-		// no need to check for nil value as the previous if check has checked
-		if node.SidecarScope.OutboundTrafficPolicy.EgressProxy != nil {
-			// user has provided an explicit destination for all the unknown traffic.
-			// build a cluster out of this destination
-			egressCluster = istio_route.GetDestinationCluster(node.SidecarScope.OutboundTrafficPolicy.EgressProxy,
-				nil, 0)
-		}
-
 		routeAction := &route.RouteAction{
-			ClusterSpecifier: &route.RouteAction_Cluster{Cluster: egressCluster},
+			ClusterSpecifier: &route.RouteAction_Cluster{Cluster: catchAllCluster(node)},
 			// Disable timeout instead of assuming some defaults.
 			Timeout: notimeout,
 			// Use deprecated value for now as the replacement MaxStreamDuration has some regressions.

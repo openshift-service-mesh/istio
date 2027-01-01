@@ -316,7 +316,7 @@ func (s *InformerHandlers) reconcilePod(input any) error {
 		// if the pod we get an Update event for no longer actually exists in the cluster,
 		// we should just skip handling the update event - we (probably) will get a Delete event.
 		if currentPod == nil {
-			log.Warnf("update event skipped - pod no longer exists")
+			log.Debugf("update event skipped - pod no longer exists")
 			return nil
 		}
 		// NOTE that we *do not* consult the old pod state for `update` events, and that is intentional,
@@ -365,6 +365,18 @@ func (s *InformerHandlers) reconcilePod(input any) error {
 				return err
 			}
 			return nil
+		}
+
+		// Drain any enrolled pod that is terminating, judged on its current state alone. The ztunnel
+		// server sends each pod's drain once, so repeat updates while terminating are no-ops.
+		// This records the drain in queue order, so a later delete for the pod always clears it,
+		// and sends it in the background so a slow ztunnel never holds up the queue.
+		// Best effort: RemovePodFromMesh still follows.
+		if isEnrolled && currentPod.DeletionTimestamp != nil {
+			log.Debug("pod is terminating, draining its inbound connections")
+			if err := s.dataplane.DrainPodInMesh(s.ctx, currentPod); err != nil {
+				log.Warnf("DrainPodInMesh for terminating pod returned error: %v", err)
+			}
 		}
 
 		// Self-heal the host probe ipset for an already-enrolled pod whose probe IP just
